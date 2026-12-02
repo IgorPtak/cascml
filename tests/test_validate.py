@@ -516,7 +516,7 @@ def test_validate_model_writes_metrics_json(species_dir, cfg):
     assert on_disk["auc_ci"] == {"method": "delong", "level": 0.95}
     assert len(on_disk["auc_test"]) == len(cfg["species"]["xi"]["pt_bins"]) - 1
     plots = sorted(p.name for p in (path.parent / "plots").iterdir())
-    assert plots == ["efficiency_vs_threshold.png", "roc.png", "score_train_test.png"]
+    assert plots == ["efficiency_vs_threshold.png", "mass_sculpting.png", "roc.png", "score_train_test.png"]
 
 
 def test_validate_model_records_bootstrap_settings(species_dir, cfg):
@@ -656,10 +656,11 @@ def test_validate_model_includes_mass_sculpting_when_present_and_omits_when_abse
     sample_hash = json.loads((sdir / "manifest.json").read_text())["sample_hash"]
     score = 0.5 * df["label"] + np.random.default_rng(21).uniform(0.0, 0.5, size=len(df))
     write_scores(scores_path(sdir, "m"), df["cand_id"], score, sample_hash, "m")
-    _, doc = validate_model(sdir, "m", cfg)
+    path, doc = validate_model(sdir, "m", cfg)
     assert doc["mass_column"] == "mass_xi"
     assert len(doc["mass_sculpting_test"]) == len(cfg["validation"]["working_points"]) * (len(cfg["species"]["xi"]["pt_bins"]) - 1)
     assert len(doc["mass_corr_test"]) == len(cfg["species"]["xi"]["pt_bins"]) - 1
+    assert (path.parent / "plots" / "mass_sculpting.png").is_file()
     json.dumps(doc, allow_nan=False)
 
     no_meta_cfg = {**cfg, "case": "no_meta", "meta_columns": {}}
@@ -667,7 +668,8 @@ def test_validate_model_includes_mass_sculpting_when_present_and_omits_when_abse
     sdir_no_meta = write_samples(df_no_meta, no_meta_cfg, "xi", [Path("/data/fake.root")], tmp_path / "no_meta").parent
     hash_no_meta = json.loads((sdir_no_meta / "manifest.json").read_text())["sample_hash"]
     write_scores(scores_path(sdir_no_meta, "m"), df_no_meta["cand_id"], df_no_meta["label"] + 0.1 * df_no_meta["pt"], hash_no_meta, "m")
-    _, doc_no_meta = validate_model(sdir_no_meta, "m", no_meta_cfg)
+    path_no_meta, doc_no_meta = validate_model(sdir_no_meta, "m", no_meta_cfg)
     assert "mass_column" not in doc_no_meta
     assert "mass_sculpting_test" not in doc_no_meta
     assert "mass_corr_test" not in doc_no_meta
+    assert not (path_no_meta.parent / "plots" / "mass_sculpting.png").exists()
