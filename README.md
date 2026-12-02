@@ -20,7 +20,7 @@ AO2D files are not in the repository. By default the config looks for them in `.
 uv run cascml prepare -c configs/cascade_analysis.yml [--input FILE.root ...] [--output DIR]
 ```
 
-Output goes to `output/<case>/<species>/`: a `manifest.json` and one Parquet file per pT bin (12 features with O2 names and order, `pt`, `charge`, `label`, `is_test`, `fold`, `cand_id`).
+Output goes to `output/<case>/<species>/`: a `manifest.json` and one Parquet file per pT bin (12 features with O2 names and order, configured `meta_columns` such as invariant masses and centrality for physics checks, `pt`, `charge`, `label`, `is_test`, `fold`, `cand_id`).
 
 `fold` is -1 for the test set and 0…K-1 for stratified folds of the training part. Use the folds (e.g. `fold == 0`) for validation, tuning and choosing thresholds; use the test set only for the final measurement.
 
@@ -34,6 +34,30 @@ for entry in m["bins"]:
     df, meta = read_sample(entry["file"], m["sample_hash"])
     train, val, test = df[df.fold > 0], df[df.fold == 0], df[df.fold == -1]
 ```
+
+## Training
+
+```bash
+uv run cascml train -c configs/cascade_analysis.yml --model MODEL [-p configs/model_params.yml] [--output DIR]
+```
+
+Trains one XGBoost classifier per pT bin on `float32` feature matrices (`fold > 0` for training, `fold == 0` for early stopping, `scale_pos_weight: auto` resolved per bin). Writes trimmed `model.ubj` per bin, `scores.parquet`, and `train_meta.json` under `output/<case>/<species>/models/<model>/`.
+
+## Validation
+
+```bash
+uv run cascml validate -c configs/cascade_analysis.yml --model MODEL [--output DIR]
+```
+
+Model-independent evaluation from `scores.parquet` joined on `cand_id`: ROC AUC (DeLong CI by default, or bootstrap via `validation.auc_ci`), PR-AUC, working-point efficiencies and background rejection (thresholds from `fold == 0`, evaluated on `fold == -1`, overall and by charge), KS train vs test, and sentinel counts. Writes `metrics.json` and `plots/`.
+
+## Exporting to ONNX
+
+```bash
+uv run cascml export -c configs/cascade_analysis.yml --model MODEL [--opset 15] [--output DIR]
+```
+
+Exports each pT bin to ONNX for `cascademlselection`, checks the tensor contract (`input` float `[None, 12]` → last output float `[None, 2]`), and verifies parity against `scores.parquet` (`max |diff| <= 1e-5` on test candidates and all sentinel candidates). Writes `<species>_pt_<lo>_<hi>.onnx` and `export_meta.json` under `models/<model>/<onnx_dir_name>/`.
 
 ## Tests
 
