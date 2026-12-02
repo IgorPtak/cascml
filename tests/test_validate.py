@@ -20,6 +20,8 @@ from cascml.validate import (
     efficiency_table,
     ks_train_test,
     load_validation_frame,
+    mass_correlation_table,
+    mass_sculpting_table,
     read_scores,
     roc_auc,
     scores_path,
@@ -544,3 +546,128 @@ def test_main_validate_without_scores_returns_1(species_dir, cfg, tmp_path, caps
     config.write_text(yaml.safe_dump(cfg))
     assert main(["validate", "-c", str(config), "--output", str(tmp_path), "--model", "missing"]) == 1
     assert "no scores for model 'missing'" in capsys.readouterr().err
+
+
+def test_mass_sculpting_detects_bump_in_middle():
+    rng = np.random.default_rng(10)
+    n = 4000
+    mass = rng.uniform(1.26, 1.38, size=n)
+    # Symmetric bump around 1.32: monotonic correlation is ~0, but KS detects sculpting.
+    score = np.exp(-((mass - 1.32) / 0.015) ** 2) + rng.normal(0.0, 0.05, size=n)
+    df = pd.DataFrame({
+        "pt_bin": 0,
+        "label": np.zeros(n, dtype=np.int8),
+        "mass_xi": mass,
+        "score": score,
+    })
+    thr = pd.DataFrame({"pt_bin": [0], "target": [0.8], "threshold": [0.5]})
+    row = mass_sculpting_table(df, thr, "mass_xi", by=["pt_bin"]).iloc[0]
+    assert row["n_bkg_passed"] > 0 and row["n_bkg_rejected"] > 0
+    assert row["ks_stat"] > 0.1
+    assert row["p_value"] < 1e-6
+
+
+def test_mass_sculpting_p_values_are_uniform_without_sculpting():
+    rng = np.random.default_rng(11)
+    n = 600
+    thr = pd.DataFrame({"pt_bin": [0], "target": [0.8], "threshold": [0.5]})
+    p_values = []
+    for _ in range(200):
+        df = pd.DataFrame({
+            "pt_bin": 0,
+            "label": np.zeros(n, dtype=np.int8),
+            "mass_xi": rng.uniform(1.26, 1.38, size=n),
+            "score": rng.uniform(0.0, 1.0, size=n),
+        })
+        p_values.append(mass_sculpting_table(df, thr, "mass_xi", by=["pt_bin"])["p_value"].iloc[0])
+    p = np.asarray(p_values)
+    assert 0.02 <= (p < 0.05).mean() <= 0.09
+    assert 0.40 <= (p < 0.5).mean() <= 0.60
+
+
+@pytest.mark.parametrize("threshold, passed, rejected", [
+    (0.95, 0, 4),
+    (0.05, 4, 0),
+], ids=["all-rejected", "all-passed"])
+def test_mass_sculpting_handles_all_rejected_or_all_passed(threshold, passed, rejected):
+    df = pd.DataFrame({
+        "pt_bin": 0,
+        "label": [0, 0, 0, 0],
+        "mass_xi": [1.28, 1.30, 1.34, 1.36],
+        "score": [0.2, 0.4, 0.6, 0.8],
+    })
+    thr = pd.DataFrame({"pt_bin": [0], "target": [0.8], "threshold": [threshold]})
+    row = mass_sculpting_table(df, thr, "mass_xi", by=["pt_bin"]).iloc[0]
+    assert row["n_bkg_passed"] == passed
+    assert row["n_bkg_rejected"] == rejected
+    assert row["ks_stat"] is None
+    assert row["p_value"] is None
+
+
+def test_mass_sculpting_rejects_missing_column_and_empty_bkg():
+    df = pd.DataFrame({"pt_bin": [0, 0], "label": [1, 1], "mass_xi": [1.32, 1.33], "score": [0.8, 0.9]})
+    thr = pd.DataFrame({"pt_bin": [0], "target": [0.8], "threshold": [0.5]})
+    with pytest.raises(ValidationError, match="missing mass column"):
+        mass_sculpting_table(df, thr, "mass_omega", by=["pt_bin"])
+    with pytest.raises(ValidationError, match="no background"):
+        mass_sculpting_table(df, thr, "mass_xi", by=["pt_bin"])
+
+
+def test_mass_correlation_detects_monotonic_tilt_and_ignores_signal():
+    rng = np.random.default_rng(12)
+    n = 1000
+    mass_bkg = rng.uniform(1.26, 1.38, size=n)
+    mass_sig = rng.normal(1.322, 0.003, size=n)
+    tilted_bkg = pd.DataFrame({
+        "pt_bin": 0,
+        "label": np.zeros(n, dtype=np.int8),
+        "mass_xi": mass_bkg,
+        "score": (mass_bkg - 1.26) / 0.12 + rng.normal(0.0, 0.05, size=n),
+    })
+    row_tilted = mass_correlation_table(tilted_bkg, "mass_xi", by=["pt_bin"]).iloc[0]
+    assert row_tilted["spearman_r"] > 0.7
+    assert row_tilted["p_value"] < 1e-6
+
+    flat_bkg_strong_sig = pd.DataFrame({
+        "pt_bin": 0,
+        "label": np.concatenate([np.zeros(n, dtype=np.int8), np.ones(n, dtype=np.int8)]),
+        "mass_xi": np.concatenate([mass_bkg, mass_sig]),
+        "score": np.concatenate([rng.uniform(0.0, 0.5, size=n), (mass_sig - 1.30) * 10.0]),
+    })
+    row_flat = mass_correlation_table(flat_bkg_strong_sig, "mass_xi", by=["pt_bin"]).iloc[0]
+    assert abs(row_flat["spearman_r"]) < 0.15
+
+
+def test_mass_correlation_handles_constant_score():
+    df = pd.DataFrame({
+        "pt_bin": 0,
+        "label": [0, 0, 0],
+        "mass_xi": [1.28, 1.32, 1.36],
+        "score": [0.5, 0.5, 0.5],
+    })
+    row = mass_correlation_table(df, "mass_xi", by=["pt_bin"]).iloc[0]
+    assert row["n_bkg"] == 3
+    assert row["spearman_r"] is None
+    assert row["p_value"] is None
+
+
+def test_validate_model_includes_mass_sculpting_when_present_and_omits_when_absent(species_dir, cfg, tmp_path, make_sample):
+    sdir, df = species_dir
+    sample_hash = json.loads((sdir / "manifest.json").read_text())["sample_hash"]
+    score = 0.5 * df["label"] + np.random.default_rng(21).uniform(0.0, 0.5, size=len(df))
+    write_scores(scores_path(sdir, "m"), df["cand_id"], score, sample_hash, "m")
+    _, doc = validate_model(sdir, "m", cfg)
+    assert doc["mass_column"] == "mass_xi"
+    assert len(doc["mass_sculpting_test"]) == len(cfg["validation"]["working_points"]) * (len(cfg["species"]["xi"]["pt_bins"]) - 1)
+    assert len(doc["mass_corr_test"]) == len(cfg["species"]["xi"]["pt_bins"]) - 1
+    json.dumps(doc, allow_nan=False)
+
+    no_meta_cfg = {**cfg, "case": "no_meta", "meta_columns": {}}
+    df_no_meta = make_sample(no_meta_cfg)
+    sdir_no_meta = write_samples(df_no_meta, no_meta_cfg, "xi", [Path("/data/fake.root")], tmp_path / "no_meta").parent
+    hash_no_meta = json.loads((sdir_no_meta / "manifest.json").read_text())["sample_hash"]
+    write_scores(scores_path(sdir_no_meta, "m"), df_no_meta["cand_id"], df_no_meta["label"] + 0.1 * df_no_meta["pt"], hash_no_meta, "m")
+    _, doc_no_meta = validate_model(sdir_no_meta, "m", no_meta_cfg)
+    assert "mass_column" not in doc_no_meta
+    assert "mass_sculpting_test" not in doc_no_meta
+    assert "mass_corr_test" not in doc_no_meta

@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-from scipy.stats import ks_2samp, norm, rankdata
+from scipy.stats import ks_2samp, norm, rankdata, spearmanr
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 from cascml.data import read_manifest, read_sample
@@ -250,6 +250,69 @@ def sentinel_table(df, features, by, threshold=SENTINEL_THRESHOLD):
     return pd.DataFrame(rows)
 
 
+def mass_sculpting_table(df, thresholds, mass_col, by):
+    """Two-sample KS test on background mass (passed vs rejected) for each working point."""
+    if mass_col not in df.columns:
+        raise ValidationError(f"missing mass column {mass_col!r}")
+    keys = [c for c in thresholds.columns if c not in ("target", "threshold")]
+    if not set(keys) <= set(by):
+        raise ValidationError(f"threshold columns {keys} must be a subset of the grouping columns {list(by)}")
+    merged = df.merge(thresholds, on=keys, how="inner")
+    group_cols = list(by) + ["target"]
+    rows = []
+    for key, group in merged.groupby(group_cols, sort=True):
+        bkg = group[group["label"] == 0]
+        if len(bkg) == 0:
+            raise ValidationError(f"group {dict(zip(group_cols, key))} has no background")
+        mass = bkg[mass_col].to_numpy(dtype=np.float64)
+        finite = np.isfinite(mass)
+        score = bkg["score"].to_numpy()
+        thr = bkg["threshold"].to_numpy()
+        passed_mass = mass[(score >= thr) & finite]
+        rejected_mass = mass[(score < thr) & finite]
+        if passed_mass.size > 0 and rejected_mass.size > 0:
+            res = ks_2samp(passed_mass, rejected_mass)
+            ks_stat, p_value = float(res.statistic), float(res.pvalue)
+        else:
+            ks_stat, p_value = None, None
+        rows.append({
+            **dict(zip(group_cols, key)),
+            "threshold": float(group["threshold"].iloc[0]),
+            "n_bkg_passed": int(passed_mass.size),
+            "n_bkg_rejected": int(rejected_mass.size),
+            "ks_stat": ks_stat,
+            "p_value": p_value,
+        })
+    return pd.DataFrame(rows)
+
+
+def mass_correlation_table(df, mass_col, by):
+    """Spearman rank correlation between score and invariant mass on background candidates."""
+    if mass_col not in df.columns:
+        raise ValidationError(f"missing mass column {mass_col!r}")
+    rows = []
+    for key, group in df.groupby(list(by), sort=True):
+        bkg = group[group["label"] == 0]
+        if len(bkg) == 0:
+            raise ValidationError(f"group {dict(zip(by, key))} has no background")
+        mass = bkg[mass_col].to_numpy(dtype=np.float64)
+        score = bkg["score"].to_numpy(dtype=np.float64)
+        finite = np.isfinite(mass) & np.isfinite(score)
+        mass, score = mass[finite], score[finite]
+        if mass.size >= 2 and np.unique(mass).size >= 2 and np.unique(score).size >= 2:
+            res = spearmanr(score, mass)
+            r, p = float(res.statistic), float(res.pvalue)
+        else:
+            r, p = None, None
+        rows.append({
+            **dict(zip(by, key)),
+            "n_bkg": int(mass.size),
+            "spearman_r": r,
+            "p_value": p,
+        })
+    return pd.DataFrame(rows)
+
+
 def load_validation_frame(species_dir, model_name):
     """All pT bins of one species with a pt_bin column and the model score joined by cand_id.
 
@@ -272,7 +335,7 @@ def load_validation_frame(species_dir, model_name):
     return frame, manifest, scores_meta
 
 
-def compute_metrics(df, features, working_points, ci_method="delong", ci_level=0.95, n_boot=0, seed=0):
+def compute_metrics(df, features, working_points, ci_method="delong", ci_level=0.95, n_boot=0, seed=0, mass_col=None):
     """All validation metrics of one model; every table is a list of row dicts, ready for JSON."""
     test = df[df["fold"] == -1]
     train = df[df["fold"] >= 1]
@@ -287,6 +350,9 @@ def compute_metrics(df, features, working_points, ci_method="delong", ci_level=0
         "ks_train_test": ks_train_test(df, ["pt_bin"]),
         "sentinels": sentinel_table(df, features, ["pt_bin"]),
     }
+    if mass_col is not None:
+        tables["mass_sculpting_test"] = mass_sculpting_table(test, thresholds, mass_col, ["pt_bin"])
+        tables["mass_corr_test"] = mass_correlation_table(test, mass_col, ["pt_bin"])
     # pandas turns None into NaN in numeric columns; NaN is not valid JSON, null is.
     return {
         name: table.astype(object).where(table.notna(), None).to_dict(orient="records")
@@ -301,10 +367,13 @@ def validate_model(species_dir, model_name, cfg):
     auc_ci = {"method": val["auc_ci"]["method"], "level": val["auc_ci"]["level"]}
     if auc_ci["method"] == "bootstrap":
         auc_ci.update(n_boot=val["bootstrap"]["n"], seed=cfg["split"]["random_state"])
+    candidate_mass_col = f"mass_{manifest['species']}"
+    mass_col = candidate_mass_col if candidate_mass_col in frame.columns else None
     metrics = compute_metrics(
         frame, manifest["features"], val["working_points"],
         ci_method=auc_ci["method"], ci_level=auc_ci["level"],
         n_boot=auc_ci.get("n_boot", 0), seed=auc_ci.get("seed", 0),
+        mass_col=mass_col,
     )
     doc = {
         "model": scores_meta["model"],
@@ -314,6 +383,7 @@ def validate_model(species_dir, model_name, cfg):
         "pt_bins": manifest["pt_bins"],
         "auc_ci": auc_ci,
         "working_points": val["working_points"],
+        **({"mass_column": mass_col} if mass_col is not None else {}),
         **metrics,
     }
     path = scores_path(species_dir, model_name).with_name("metrics.json")
