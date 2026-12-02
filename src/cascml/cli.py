@@ -250,10 +250,15 @@ def run_train(args):
         for s in stats:
             spw = s["scale_pos_weight"]
             spw_text = "default" if spw is None else f"{spw:.1f}"
-            print(
-                f"  pT [{s['pt_lo']}, {s['pt_hi']}): "
-                f"best_iter={s['best_iteration']}, val_auc={s['best_score']:.4f}, scale_pos_weight={spw_text}"
-            )
+            parts = [
+                f"best_iter={s['best_iteration']}"
+                if s["best_iteration"] is not None
+                else f"rounds={s['n_rounds_trained']}"
+            ]
+            if s["best_score"] is not None:
+                parts.append(f"val_auc={s['best_score']:.4f}")
+            parts.append(f"scale_pos_weight={spw_text}")
+            print(f"  pT [{s['pt_lo']}, {s['pt_hi']}): {', '.join(parts)}")
     return 0
 
 

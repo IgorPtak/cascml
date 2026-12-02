@@ -206,3 +206,22 @@ def test_main_train_rejects_bad_params(species_dir, cfg, tmp_path, capsys):
     params.write_text(yaml.safe_dump({"default": {**FAST_PARAMS, "scale_pos_weight": "balanced"}}))
     assert main(["train", "-c", str(config), "-p", str(params), "--output", str(tmp_path), "--model", "m"]) == 1
     assert "scale_pos_weight" in capsys.readouterr().err
+
+
+def test_main_train_without_early_stopping(species_dir, cfg, tmp_path, capsys):
+    sdir, _ = species_dir
+    config = tmp_path / "analysis.yml"
+    config.write_text(yaml.safe_dump(cfg))
+    no_es_params = {k: v for k, v in FAST_PARAMS.items() if k != "early_stopping_rounds"}
+    params = tmp_path / "params.yml"
+    params.write_text(yaml.safe_dump({"default": no_es_params}))
+
+    assert main(["train", "-c", str(config), "-p", str(params), "--output", str(tmp_path), "--model", "m"]) == 0
+    out = capsys.readouterr().out
+    assert f"rounds={no_es_params['n_estimators']}" in out
+    assert "scale_pos_weight=default" in out
+    assert "val_auc=" not in out
+    assert "best_iter=" not in out
+
+    meta = json.loads((sdir / "models" / "m" / "train_meta.json").read_text())
+    assert all(row["best_iteration"] is None and row["best_score"] is None for row in meta["bins"])
