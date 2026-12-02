@@ -5,6 +5,12 @@ import numpy as np
 from matplotlib.figure import Figure
 from sklearn.metrics import roc_curve
 
+NOMINAL_MASS = {"xi": 1.32171, "omega": 1.67245}
+MASS_LABELS = {
+    "xi": r"$M(\Lambda\pi)$ [GeV/$c^2$]",
+    "omega": r"$M(\Lambda\mathrm{K})$ [GeV/$c^2$]",
+}
+
 
 def _bin_label(edges, b):
     return f"{edges[b]:g} ≤ $p_\\mathrm{{T}}$ < {edges[b + 1]:g} GeV/$c$"
@@ -80,6 +86,47 @@ def plot_efficiency_vs_threshold(df, doc):
     return fig
 
 
+def plot_mass_sculpting(df, doc, n_bins=40):
+    """Normalised background mass distributions per pT bin before and after working-point cuts."""
+    edges = doc["pt_bins"]
+    mass_col = doc["mass_column"]
+    species = doc.get("species")
+    n = len(edges) - 1
+    fig = Figure(figsize=(5 * n, 5.6), layout="constrained")
+    axes = np.atleast_1d(fig.subplots(1, n))
+    test_bkg = df[(df["fold"] == -1) & (df["label"] == 0)]
+    corr = {row["pt_bin"]: row for row in doc.get("mass_corr_test", [])}
+    for b, ax in enumerate(axes):
+        group = test_bkg[test_bkg["pt_bin"] == b]
+        mass = group[mass_col].to_numpy(dtype=np.float64)
+        finite = np.isfinite(mass)
+        mass = mass[finite]
+        scores = group["score"].to_numpy()[finite]
+        if mass.size > 0 and mass.min() < mass.max():
+            bins = np.linspace(mass.min(), mass.max(), n_bins + 1)
+            ax.hist(mass, bins=bins, density=True, histtype="stepfilled", alpha=0.25, color="grey",
+                    label=f"all bkg (n={mass.size})")
+            for row in [r for r in doc["mass_sculpting_test"] if r["pt_bin"] == b]:
+                passed = mass[scores >= row["threshold"]]
+                if passed.size == 0:
+                    continue
+                if row["p_value"] is not None:
+                    label = f"{row['target']:.0%} WP (n={passed.size}, KS={row['ks_stat']:.3f}, p={row['p_value']:.2g})"
+                else:
+                    label = f"{row['target']:.0%} WP (n={passed.size})"
+                ax.hist(passed, bins=bins, density=True, histtype="step", lw=1.5, label=label)
+            if species in NOMINAL_MASS and bins[0] <= NOMINAL_MASS[species] <= bins[-1]:
+                m0 = NOMINAL_MASS[species]
+                ax.axvline(m0, ls=":", color="black", lw=1.0, label=f"PDG {species} ({m0:.4f})")
+        title = _bin_label(edges, b)
+        if b in corr and corr[b]["spearman_r"] is not None:
+            title += f"\nSpearman r = {corr[b]['spearman_r']:+.3f} (p = {corr[b]['p_value']:.2g})"
+        ax.set(xlabel=MASS_LABELS.get(species, mass_col), ylabel="normalised counts", title=title)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), fontsize="x-small", frameon=True)
+    return fig
+
+
 PLOTS = {
     "roc": plot_roc,
     "score_train_test": plot_score_train_test,
@@ -95,5 +142,9 @@ def write_plots(df, doc, out_dir):
     for name, draw in PLOTS.items():
         path = out_dir / f"{name}.png"
         draw(df, doc).savefig(path, dpi=120)
+        paths.append(path)
+    if doc.get("mass_column") and doc["mass_column"] in df.columns and "mass_sculpting_test" in doc:
+        path = out_dir / "mass_sculpting.png"
+        plot_mass_sculpting(df, doc).savefig(path, dpi=120)
         paths.append(path)
     return paths
