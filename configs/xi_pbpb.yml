@@ -1,0 +1,85 @@
+case: xi_pbpb
+
+# MC PbPb, production 25f3 re-run for Xi (2026-12-04): Xi window only (xiMassWindow 0.06, sidebands included).
+# data/pbpb_xi/ holds a symlink to the external drive (/Volumes/ALICE_EXT/data/ML/).
+# Do not combine with data/pbpb/AO2D25f3.root: it holds the same events, so the same candidates would land
+# in both train and test under different cand_id.
+input:
+  files:
+  - ../../data/pbpb_xi/AO2D25f3_gp_xi_.root
+  df_prefix: DF_
+  tree: O2camlcandidates
+  step_size: 100 MB
+
+features:
+  cascradius:          {column: fCascRadius}
+  v0radius:            {column: fV0radius}
+  casccosPA:           {column: fCascPA, transform: cos}
+  v0cosPA:             {column: fV0PA,   transform: cos}
+  dcapostopv:          {column: fDCApostopv}
+  dcanegtopv:          {column: fDCAnegtopv}
+  dcabachtopv:         {column: fDCAbachtopv}
+  dcacascdaughters:    {column: fDCACascDaughters}
+  dcaV0daughters:      {column: fDCAV0daughters}
+  dcav0topv:           {column: fDCAv0topv}
+  bachBaryonCosPA:     {column: fBachBaryonCosPA}
+  bachBaryonDCAxyToPV: {column: fBachBaryonDCAxyToPV}
+
+# Stored in the samples for physics checks (mass sculpting, centrality); never model inputs.
+meta_columns:
+  mass_xi:    {column: fMXi}
+  mass_omega: {column: fMOmega}
+  centrality: {column: fCentrality}
+
+species:
+  xi:
+    mass_window_bit: 0
+    signal_flags: {minus: fIsXiMinus, plus: fIsXiPlus}
+    split_by_charge: false
+    # Same bins as omega_pbpb.
+    pt_bins: [0.5, 1.5, 3.0, 10.0]
+    # ~25 M background candidates in the Xi window; keep 20% of the training part (all signal and the
+    # whole test background are kept).
+    bkg_fraction: 0.2
+
+classes:
+  - {name: bkg, source: mc}
+  - {name: signal, source: mc}
+
+# Hyperloop train config (cascade-m-l-selection-tree-creator); checked against the data:
+# these are also the effective cuts (no tighter upstream cut).
+tree_creator_cuts:
+  getXiMinus: true    # get* switches are not read by cascadeMLSelectionTreeCreator
+  getXiPlus: true
+  getOmegaMinus: false
+  getOmegaPlus: false
+  xiMassWindow: 0.06
+  omegaMassWindow: null  # value not recorded; in the data no candidate has the Omega-window bit
+  v0setting_cospa: 0.97
+  v0setting_dcav0dau: 1.0
+  v0setting_dcapostopv: 0.05
+  v0setting_dcanegtopv: 0.05
+  v0setting_radius: 0.9
+  cascadesetting_cospa: 0.97
+  cascadesetting_dcacascdau: 1.0
+  cascadesetting_dcabachtopv: 0.05
+  cascadesetting_cascradius: 0.9
+  cascadesetting_v0masswindow: 0.01
+  cascadesetting_mindcav0topv: 0.05
+
+split:
+  test_size: 0.3
+  n_folds: 5
+  random_state: 42
+
+guards:
+  min_signal_train: 200
+  min_signal_test: 50
+
+validation:
+  auc_ci: {method: delong, level: 0.95}  # method: delong | bootstrap
+  bootstrap: {n: 1000}                   # replicas, used only with auc_ci.method: bootstrap
+  working_points: [0.7, 0.8, 0.9]
+
+export:
+  onnx_dir_name: onnx
