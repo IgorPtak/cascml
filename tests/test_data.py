@@ -10,6 +10,7 @@ from cascml.data import (
     assign_pt_bins,
     check_guards,
     downsample_background,
+    is_background_test,
     list_trees,
     load_species,
     prepare_species,
@@ -220,11 +221,12 @@ def test_pt_bins_match_o2_find_pt_bin():
 def binned():
     # Two bins, 30% signal in each.
     rng = np.random.default_rng(2)
-    n = 1000
+    n = 20_000
     return pd.DataFrame(
         {
             "pt_bin": np.repeat([0, 1], n // 2).astype(np.int8),
             "label": (rng.random(n) < 0.3).astype(np.int8),
+            "cand_id": np.arange(n, dtype=np.int64),
         }
     )
 
@@ -232,10 +234,19 @@ def binned():
 def test_split_is_stratified_per_bin(binned):
     out = split_train_test(binned, 0.3, 5, 42)
     for _, group in out.groupby("pt_bin"):
-        assert abs(group["is_test"].mean() - 0.3) < 0.01
+        signal = group["label"] == 1
+        # Signal: exact stratified split; background: hash of cand_id, test_size up to binomial fluctuations.
+        assert abs(group.loc[signal, "is_test"].mean() - 0.3) < 0.001
+        assert abs(group.loc[~signal, "is_test"].mean() - 0.3) < 0.02
         sig_frac_train = group.loc[~group["is_test"], "label"].mean()
         sig_frac_test = group.loc[group["is_test"], "label"].mean()
-        assert abs(sig_frac_train - sig_frac_test) < 0.01
+        assert abs(sig_frac_train - sig_frac_test) < 0.02
+
+
+def test_background_test_membership_is_the_hash(binned):
+    out = split_train_test(binned, 0.3, 5, 42)
+    bkg = out[out["label"] == 0]
+    assert (bkg["is_test"].to_numpy() == is_background_test(bkg["cand_id"], 0.3, 42)).all()
 
 
 def test_folds_cover_training_part_only(binned):
@@ -269,13 +280,15 @@ def test_split_does_not_depend_on_row_numbering(binned):
 
 
 def test_split_rejects_bin_without_both_classes():
-    df = pd.DataFrame({"pt_bin": np.zeros(10, dtype=np.int8), "label": np.zeros(10, dtype=np.int8)})
+    df = pd.DataFrame({"pt_bin": np.zeros(10, dtype=np.int8), "label": np.zeros(10, dtype=np.int8),
+                       "cand_id": np.arange(10, dtype=np.int64)})
     with pytest.raises(DataError, match="pT bin 0"):
         split_train_test(df, 0.3, 5, 42)
 
 
 def test_split_rejects_bin_too_small_for_folds():
-    df = pd.DataFrame({"pt_bin": np.zeros(10, dtype=np.int8), "label": np.array([1] * 3 + [0] * 7, dtype=np.int8)})
+    df = pd.DataFrame({"pt_bin": np.zeros(10, dtype=np.int8), "label": np.array([1] * 3 + [0] * 7, dtype=np.int8),
+                       "cand_id": np.arange(10, dtype=np.int64)})
     with pytest.raises(DataError, match="too few candidates"):
         split_train_test(df, 0.3, 5, 42)
 
@@ -390,21 +403,26 @@ def test_uniform_from_id_is_uniform_and_reproducible():
     assert not np.array_equal(u[:100], uniform_from_id(np.arange(100), seed=43))
 
 
-def test_downsample_keeps_all_signal_and_fraction_of_background():
+def test_downsample_keeps_signal_and_test_background_and_fraction_of_training_background():
     n = 100_000
     frame = pd.DataFrame({"label": np.tile(np.array([0, 0, 0, 1], dtype=np.int8), n // 4),
                           "cand_id": np.arange(n, dtype=np.int64)})
-    out = downsample_background(frame, 0.2, seed=42)
+    out = downsample_background(frame, 0.2, test_size=0.3, seed=42)
     assert (out["label"] == 1).sum() == n // 4
-    assert (out["label"] == 0).sum() / (3 * n // 4) == pytest.approx(0.2, abs=0.01)
+    bkg_in = frame[frame["label"] == 0]
+    test_in = is_background_test(bkg_in["cand_id"], 0.3, 42)
+    bkg_out = out[out["label"] == 0]
+    test_out = is_background_test(bkg_out["cand_id"], 0.3, 42)
+    assert test_out.sum() == test_in.sum()  # the test background is kept whole
+    assert (~test_out).sum() / (~test_in).sum() == pytest.approx(0.2, abs=0.01)
 
 
 def test_downsample_is_nested_and_identity_at_one():
     frame = pd.DataFrame({"label": np.zeros(10_000, dtype=np.int8), "cand_id": np.arange(10_000, dtype=np.int64)})
-    small = set(downsample_background(frame, 0.1, seed=1)["cand_id"])
-    large = set(downsample_background(frame, 0.2, seed=1)["cand_id"])
+    small = set(downsample_background(frame, 0.1, test_size=0.3, seed=1)["cand_id"])
+    large = set(downsample_background(frame, 0.2, test_size=0.3, seed=1)["cand_id"])
     assert small < large
-    assert downsample_background(frame, 1.0, seed=1) is frame
+    assert downsample_background(frame, 1.0, test_size=0.3, seed=1) is frame
 
 
 def test_load_species_downsampling_does_not_depend_on_chunking(make_ao2d, cfg):
@@ -416,3 +434,18 @@ def test_load_species_downsampling_does_not_depend_on_chunking(make_ao2d, cfg):
         cfg["input"]["step_size"] = step
         ids.append(list(load_species(trees, cfg, "xi")["cand_id"]))
     assert ids[0] == ids[1]
+
+
+def test_downsampling_spares_the_test_background(make_ao2d, cfg):
+    rows = [{"fMassWindows": 1, "fIsXiMinus": i % 10 == 0} for i in range(4000)]
+    trees = list_trees([make_ao2d([rows])], "DF_", "O2camlcandidates")
+    cfg["species"]["xi"]["bkg_fraction"] = 0.1
+    split = cfg["split"]
+    df = load_species(trees, cfg, "xi").assign(pt_bin=np.int8(0))
+    out = split_train_test(df, split["test_size"], split["n_folds"], split["random_state"])
+    all_bkg_ids = np.array([i for i in range(4000) if i % 10 != 0])
+    expected_test = set(all_bkg_ids[is_background_test(all_bkg_ids, split["test_size"], split["random_state"])])
+    bkg = out[out["label"] == 0]
+    assert set(bkg.loc[bkg["is_test"], "cand_id"]) == expected_test
+    n_train_bkg = (~bkg["is_test"]).sum()
+    assert n_train_bkg / (len(all_bkg_ids) - len(expected_test)) == pytest.approx(0.1, abs=0.03)
