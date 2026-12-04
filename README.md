@@ -22,7 +22,7 @@ uv run cascml prepare -c configs/cascade_analysis.yml [--input FILE.root ...] [-
 
 Output goes to `output/<case>/<species>/`: a `manifest.json` and one Parquet file per pT bin (12 features with O2 names and order, configured `meta_columns` such as invariant masses and centrality for physics checks, `pt`, `charge`, `label`, `is_test`, `fold`, `cand_id`).
 
-`fold` is -1 for the test set and 0…K-1 for stratified folds of the training part. Use the folds (e.g. `fold == 0`) for validation, tuning and choosing thresholds; use the test set only for the final measurement.
+`fold` is -1 for the test set and 0…K-1 for stratified folds of the training part. `bkg_fraction` downsamples only the background of the training part; the test background is kept whole, so test metrics see the true signal-to-background ratio. Use the folds (e.g. `fold == 0`) for validation, tuning and choosing thresholds; use the test set only for the final measurement.
 
 `cand_id` identifies a candidate (its entry number over all input trees); join model scores to the sample on `cand_id`, never on row order.
 

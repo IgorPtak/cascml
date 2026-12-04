@@ -15,8 +15,8 @@ from sklearn.model_selection import StratifiedKFold, train_test_split
 # Key under which cascml stores its metadata in the Parquet schema.
 PARQUET_META_KEY = b"cascml"
 # Bump when the sample columns or metadata change; read_sample rejects other versions.
-# 1: initial format, 2: cand_id column, 3: meta_columns.
-FORMAT_VERSION = 3
+# 1: initial format, 2: cand_id column, 3: meta_columns, 4: bkg_fraction applies to the training part only.
+FORMAT_VERSION = 4
 SAMPLE_COLUMNS_EXTRA = ("pt", "charge", "label", "is_test", "fold", "cand_id")
 
 
@@ -122,11 +122,25 @@ def uniform_from_id(cand_id, seed):
     return (z >> np.uint64(11)).astype(np.float64) / 2.0**53
 
 
-def downsample_background(frame, fraction, seed):
-    """Keep all signal and the background candidates with uniform_from_id < fraction."""
+def is_background_test(cand_id, test_size, seed):
+    """Test-set membership of a background candidate, from its cand_id alone.
+
+    Known while the input is still read chunk by chunk, so the test background can be kept whole
+    while the training background is downsampled. Uses seed + 1, independent of the downsampling hash.
+    """
+    return uniform_from_id(cand_id, seed + 1) < test_size
+
+
+def downsample_background(frame, fraction, test_size, seed):
+    """Keep all signal, all test background and the training background with uniform_from_id < fraction."""
     if fraction >= 1:
         return frame
-    keep = (frame["label"] == 1) | (uniform_from_id(frame["cand_id"], seed) < fraction)
+    ids = frame["cand_id"]
+    keep = (
+        (frame["label"] == 1)
+        | is_background_test(ids, test_size, seed)
+        | (uniform_from_id(ids, seed) < fraction)
+    )
     return frame[keep].reset_index(drop=True)
 
 
@@ -135,6 +149,7 @@ def load_species(trees, cfg, species):
     sp = cfg["species"][species]
     columns = required_columns(cfg, species)
     check_columns(trees[0], columns)
+    split = cfg["split"]
     frames = []
     for chunk, report in uproot.iterate(
         trees, columns, step_size=cfg["input"]["step_size"], library="pd", report=True
@@ -143,7 +158,7 @@ def load_species(trees, cfg, species):
         ids = np.arange(report.global_entry_start, report.global_entry_stop, dtype=np.int64)
         chunk = chunk.assign(cand_id=ids)
         frame = to_model_frame(select_species(chunk, sp), cfg["features"], cfg["meta_columns"])
-        frames.append(downsample_background(frame, sp.get("bkg_fraction", 1.0), cfg["split"]["random_state"]))
+        frames.append(downsample_background(frame, sp.get("bkg_fraction", 1.0), split["test_size"], split["random_state"]))
     return pd.concat(frames, ignore_index=True)
 
 
@@ -156,9 +171,13 @@ def assign_pt_bins(df, edges):
 
 
 def split_train_test(df, test_size, n_folds, random_state):
-    """Add `is_test` and `fold`, stratified by label separately in every pT bin.
+    """Add `is_test` and `fold` separately in every pT bin.
 
-    Test candidates get fold -1; the rest is split into folds 0..n_folds-1 for validation / cross-validation.
+    Signal is split into train/test with an exact stratified split. Background test membership comes from
+    is_background_test (a hash of cand_id), the same rule downsample_background uses to keep the test
+    background whole; with many background candidates its test share is test_size up to binomial
+    fluctuations. Test candidates get fold -1; the training part is split into stratified folds
+    0..n_folds-1 for validation / cross-validation.
     """
     # Series aligned on df.index, so the result does not depend on how the rows are numbered.
     is_test = pd.Series(False, index=df.index)
@@ -167,10 +186,14 @@ def split_train_test(df, test_size, n_folds, random_state):
         counts = group["label"].value_counts()
         if len(counts) < 2:
             raise DataError(f"pT bin {b}: need both signal and background to split, got {counts.to_dict()}")
+        signal = (group["label"] == 1).to_numpy()
+        bkg_idx = group.index[~signal]
+        bkg_test = is_background_test(group["cand_id"].to_numpy()[~signal], test_size, random_state)
         try:
-            train_idx, test_idx = train_test_split(
-                group.index, test_size=test_size, random_state=random_state, stratify=group["label"]
-            )
+            sig_train, sig_test = train_test_split(group.index[signal], test_size=test_size, random_state=random_state)
+            # union() sorts, so the fold split below sees the rows in index order.
+            train_idx = pd.Index(sig_train).union(bkg_idx[~bkg_test])
+            test_idx = pd.Index(sig_test).union(bkg_idx[bkg_test])
             labels = group.loc[train_idx, "label"]
             if labels.value_counts().min() < n_folds:
                 # scikit-learn only warns here and would produce folds without signal.
