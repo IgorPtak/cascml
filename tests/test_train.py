@@ -225,3 +225,38 @@ def test_main_train_without_early_stopping(species_dir, cfg, tmp_path, capsys):
 
     meta = json.loads((sdir / "models" / "m" / "train_meta.json").read_text())
     assert all(row["best_iteration"] is None and row["best_score"] is None for row in meta["bins"])
+
+
+def _write_config_and_params(cfg, tmp_path, model_params=None):
+    """Analysis config plus two params files that give different numbers of trees."""
+    if model_params is not None:
+        cfg = {**cfg, "model_params": model_params}
+    config = tmp_path / "analysis.yml"
+    config.write_text(yaml.safe_dump(cfg))
+    (tmp_path / "model_params.yml").write_text(yaml.safe_dump({"default": {**FAST_PARAMS, "n_estimators": 3}}))
+    (tmp_path / "case_params.yml").write_text(yaml.safe_dump({"default": {**FAST_PARAMS, "n_estimators": 7}}))
+    (tmp_path / "cli_params.yml").write_text(yaml.safe_dump({"default": {**FAST_PARAMS, "n_estimators": 11}}))
+    return config
+
+
+@pytest.mark.parametrize(
+    "model_params, cli, expected_file, expected_trees",
+    [
+        pytest.param(None, None, "model_params.yml", 3, id="default-next-to-config"),
+        pytest.param("case_params.yml", None, "case_params.yml", 7, id="config-key"),
+        pytest.param("case_params.yml", "cli_params.yml", "cli_params.yml", 11, id="cli-wins"),
+    ],
+)
+def test_main_train_picks_model_params_file(
+    species_dir, cfg, tmp_path, model_params, cli, expected_file, expected_trees
+):
+    sdir, _ = species_dir
+    config = _write_config_and_params(cfg, tmp_path, model_params)
+    argv = ["train", "-c", str(config), "--output", str(tmp_path), "--model", "m"]
+    if cli:
+        argv += ["-p", str(tmp_path / cli)]
+    assert main(argv) == 0
+    meta = json.loads((sdir / "models" / "m" / "train_meta.json").read_text())
+    assert meta["params_file"] == str((tmp_path / expected_file).resolve())
+    assert meta["params"]["n_estimators"] == expected_trees
+

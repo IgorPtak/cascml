@@ -137,3 +137,13 @@ def test_bkg_fraction_out_of_range(cfg, value):
     cfg["species"]["xi"]["bkg_fraction"] = value
     with pytest.raises(ConfigError, match="bkg_fraction"):
         validate_analysis(cfg)
+
+
+def test_model_params_key_is_optional_and_checked(cfg):
+    validate_analysis(cfg)  # absent: fine
+    cfg["model_params"] = "params_case.yml"
+    validate_analysis(cfg)
+    for bad in ("", 3, ["a.yml"]):
+        cfg["model_params"] = bad
+        with pytest.raises(ConfigError, match="model_params"):
+            validate_analysis(cfg)

@@ -11,6 +11,9 @@ input:
   tree: O2camlcandidates
   step_size: 100 MB
 
+# XGBoost hyperparameters for this case (relative to this file); not part of sample_hash.
+model_params: model_params_xi_pbpb.yml
+
 features:
   cascradius:          {column: fCascRadius}
   v0radius:            {column: fV0radius}

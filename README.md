@@ -43,6 +43,8 @@ uv run cascml train -c configs/cascade_analysis.yml --model MODEL [-p configs/mo
 
 Trains one XGBoost classifier per pT bin on `float32` feature matrices (`fold > 0` for training, `fold == 0` for early stopping, `scale_pos_weight: auto` resolved per bin). Writes trimmed `model.ubj` per bin, `scores.parquet`, and `train_meta.json` under `output/<case>/<species>/models/<model>/`.
 
+Hyperparameters come from, in this order: the `-p` file; the file named by the optional `model_params` key of the analysis config (relative to the config, e.g. `model_params: model_params_xi_pbpb.yml`); `model_params.yml` next to the config. In that file, `default` is overridden by `per_species.<species>`. The `model_params` key is not part of `sample_hash`, so changing it does not require `cascml prepare` again. The file used is recorded as `params_file` in `train_meta.json`.
+
 ## Validation
 
 ```bash
