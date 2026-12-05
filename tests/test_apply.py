@@ -1,0 +1,100 @@
+import json
+from pathlib import Path
+
+import numpy as np
+import pyarrow.parquet as pq
+import pytest
+import xgboost as xgb
+import yaml
+
+from cascml.apply import APPLIED_META_KEY, apply_model, applied_path
+from cascml.cli import main
+from cascml.data import bin_dir_name, list_trees, read_manifest, write_samples
+from cascml.export import ExportError, export_species
+from cascml.train import feature_matrix, train_species
+
+PARAMS = {"n_estimators": 20, "max_depth": 2, "learning_rate": 0.3, "eval_metric": "auc", "n_jobs": 1}
+FLAGS = ("fIsXiMinus", "fIsXiPlus", "fIsOmegaMinus", "fIsOmegaPlus")
+
+
+@pytest.fixture
+def exported(cfg, tmp_path, make_sample):
+    """Species dir with model 'm' trained and exported to ONNX."""
+    df = make_sample(cfg, signal_shift=1.0)
+    sdir = write_samples(df, cfg, "xi", [Path("/data/fake.root")], tmp_path).parent
+    train_species(sdir, PARAMS, "m", seed=42)
+    export_species(sdir, "m", cfg["export"]["onnx_dir_name"], opset=15, seed=0)
+    return sdir
+
+
+@pytest.fixture
+def data_file(make_ao2d):
+    """Real-data-like AO2D: no MC flag columns; varied features; two candidates outside the Xi window or bins."""
+    rng = np.random.default_rng(1)
+    rows = [
+        {
+            "fCascRadius": rng.uniform(0.5, 20), "fV0radius": rng.uniform(1, 30),
+            "fCascPA": rng.uniform(0, 0.2), "fV0PA": rng.uniform(0, 0.2),
+            "fDCAbachtopv": rng.normal(), "fBachBaryonDCAxyToPV": 1000.0 if i % 7 == 0 else rng.normal(),
+            "fPt": rng.uniform(0.6, 9.0), "fCharge": int(rng.choice([-1, 1])),
+        }
+        for i in range(60)
+    ]
+    rows.append({"fPt": 2.0, "fMassWindows": 2})  # Omega window only: not an Xi candidate
+    rows.append({"fPt": 0.1})  # below the first pT bin: not scored (as in O2)
+    return make_ao2d([rows[:30], rows[30:]], drop=FLAGS)
+
+
+def test_apply_scores_every_candidate_like_the_trained_model(exported, data_file, cfg):
+    trees = list_trees([data_file], "DF_", "O2camlcandidates")
+    out, df = apply_model(trees, cfg, "xi", exported, "m", "data", [data_file])
+
+    assert out == applied_path(exported, "m", "data")
+    assert len(df) == 60  # the two candidates outside the window / bins are dropped
+    assert df["cand_id"].tolist() == list(range(60))
+    assert df["score"].between(0, 1).all()
+    assert "label" not in df.columns
+
+    manifest = read_manifest(exported)
+    for b, entry in enumerate(manifest["bins"]):
+        rows = df[df["pt_bin"] == b]
+        clf = xgb.XGBClassifier()
+        clf.load_model(exported / "models" / "m" / bin_dir_name(entry["pt_lo"], entry["pt_hi"]) / "model.ubj")
+        expected = clf.predict_proba(feature_matrix(rows, manifest["features"]))[:, 1]
+        assert np.max(np.abs(rows["score"].to_numpy() - expected), initial=0.0) <= 1e-5
+
+    meta = json.loads(pq.read_schema(out).metadata[APPLIED_META_KEY])
+    assert meta["model"] == "m"
+    assert meta["sample_hash"] == manifest["sample_hash"]
+    assert meta["input_files"] == [str(data_file)]
+
+
+def test_apply_uses_cos_of_angles(exported, data_file, cfg):
+    trees = list_trees([data_file], "DF_", "O2camlcandidates")
+    _, df = apply_model(trees, cfg, "xi", exported, "m", "data", [data_file])
+    assert df["casccosPA"].min() > 0.97  # angles up to 0.2 rad, so cos >= 0.98
+
+
+def test_apply_needs_export(cfg, tmp_path, make_sample, data_file):
+    sdir = write_samples(make_sample(cfg, signal_shift=1.0), cfg, "xi", [Path("/data/fake.root")], tmp_path).parent
+    train_species(sdir, PARAMS, "m", seed=42)
+    trees = list_trees([data_file], "DF_", "O2camlcandidates")
+    with pytest.raises(ExportError, match="run cascml export"):
+        apply_model(trees, cfg, "xi", sdir, "m", "data", [data_file])
+
+
+def test_apply_rejects_changed_onnx_file(exported, data_file, cfg):
+    onnx = next((exported / "models" / "m" / "onnx").glob("*.onnx"))
+    onnx.write_bytes(onnx.read_bytes() + b"\0")
+    trees = list_trees([data_file], "DF_", "O2camlcandidates")
+    with pytest.raises(ExportError, match="sha256"):
+        apply_model(trees, cfg, "xi", exported, "m", "data", [data_file])
+
+
+def test_main_apply(exported, data_file, cfg, tmp_path, capsys):
+    config = tmp_path / "analysis.yml"
+    config.write_text(yaml.safe_dump(cfg))
+    argv = ["apply", "-c", str(config), "--output", str(tmp_path), "--model", "m", "--input", str(data_file)]
+    assert main(argv) == 0
+    assert "candidates scored" in capsys.readouterr().out
+    assert applied_path(exported, "m", "AO2D").is_file()  # default name: input file stem
