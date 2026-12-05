@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 
 from cascml.data import SAMPLE_COLUMNS_EXTRA, DataError, list_trees, prepare_species, resolve_inputs, write_samples
+from cascml.apply import apply_model
 from cascml.export import ExportError, export_species
 from cascml.validate import AUC_CI_METHODS, ValidationError, validate_model
 from cascml.train import train_species
@@ -298,6 +299,24 @@ def run_export(args):
     return 0
 
 
+def run_apply(args):
+    """`cascml apply`: score candidates of other AO2D files (e.g. real data) with an exported model."""
+    cfg = load_yaml(args.config)
+    validate_analysis(cfg)
+    input_files = resolve_inputs(args.input, Path.cwd())
+    trees = list_trees(input_files, cfg["input"]["df_prefix"], cfg["input"]["tree"])
+    name = args.name or input_files[0].stem
+    output_root = _output_root(args)
+    for sp_name in cfg["species"]:
+        species_dir = output_root / cfg["case"] / sp_name
+        out, df = apply_model(trees, cfg, sp_name, species_dir, args.model, name, input_files)
+        print(f"species {sp_name}, model {args.model}: {out}")
+        edges = cfg["species"][sp_name]["pt_bins"]
+        for b in range(len(edges) - 1):
+            print(f"  pT [{edges[b]}, {edges[b + 1]}): {int((df['pt_bin'] == b).sum())} candidates scored")
+    return 0
+
+
 def _contains_key(obj, key):
     """Return True if `key` appears in any mapping nested anywhere in `obj`."""
     if isinstance(obj, dict):
@@ -364,6 +383,16 @@ def main(argv=None):
     export.add_argument("--model", required=True, help="model name (read from models/<model>/)")
     export.add_argument("--opset", type=int, default=15, help="ONNX opset (default: 15)")
     export.set_defaults(func=run_export)
+
+    apply = commands.add_parser(
+        "apply", parents=[common], help="score candidates of other AO2D files (e.g. real data) with an exported model"
+    )
+    apply.add_argument("--model", required=True, help="model name (its ONNX files from cascml export are used)")
+    apply.add_argument("--input", nargs="+", required=True, metavar="FILE", help="AO2D files with O2camlcandidates")
+    apply.add_argument(
+        "--name", help="name of the output file models/<model>/applied/<name>.parquet (default: first input file name)"
+    )
+    apply.set_defaults(func=run_apply)
 
     args = parser.parse_args(argv)
     try:

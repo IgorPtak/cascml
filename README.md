@@ -61,6 +61,14 @@ uv run cascml export -c configs/cascade_analysis.yml --model MODEL [--opset 15] 
 
 Exports each pT bin to ONNX for `cascademlselection`, checks the tensor contract (`input` float `[None, 12]` → last output float `[None, 2]`), and verifies parity against `scores.parquet` (`max |diff| <= 1e-5` on test candidates and all sentinel candidates). Writes `<species>_pt_<lo>_<hi>.onnx` and `export_meta.json` under `models/<model>/<onnx_dir_name>/`.
 
+## Applying a model to other data
+
+```bash
+uv run cascml apply -c configs/xi_pbpb.yml --model MODEL --input DATA.root [...] [--name NAME] [--output DIR]
+```
+
+Scores candidates of other `O2camlcandidates` files, e.g. real data from the tree creator with `processRealData`, with the exported ONNX files (the same files O2 would run; run `cascml export` first). Candidates of the species mass window inside the model pT bins get features computed as in `prepare`, then `score`. MC flag columns are not needed. Writes `output/<case>/<species>/models/<model>/applied/<NAME>.parquet` (features, meta columns, `pt`, `charge`, `pt_bin`, `cand_id`, `score`; default name: first input file name). `cand_id` numbers the candidates of these input files and is unrelated to the sample `cand_id`.
+
 ## Tests
 
 ```bash
