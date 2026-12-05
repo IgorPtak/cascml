@@ -7,9 +7,21 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-import uproot
 
-from cascml.data import BASE_COLUMNS, DataError, assign_pt_bins, check_columns, read_manifest, to_model_frame
+from cascml.data import (
+    DATA_ID_OFFSET,
+    SOURCE_DATA,
+    DataError,
+    assign_pt_bins,
+    candidate_columns,
+    check_columns,
+    in_mass_window,
+    is_background_test,
+    iterate_candidates,
+    read_manifest,
+    read_sample,
+    to_model_frame,
+)
 from cascml.export import ExportError, open_session, predict_signal, sha256
 from cascml.train import feature_matrix
 
@@ -47,17 +59,16 @@ def load_onnx_models(model_dir, onnx_dir_name, manifest):
 
 
 def read_candidates(trees, cfg, species, step_size):
-    """All candidates of `species`' mass window with features, meta columns, pt, charge; label = -1."""
+    """All candidates of `species`' mass window with features, meta columns, pt, charge; label = -1.
+
+    cand_id = DATA_ID_OFFSET + entry number, the same rule as for the real-data background in prepare.
+    """
     sp = cfg["species"][species]
-    columns = [spec["column"] for spec in cfg["features"].values()]
-    columns += [spec["column"] for spec in cfg["meta_columns"].values()]
-    columns += list(BASE_COLUMNS)
+    columns = candidate_columns(cfg)
     check_columns(trees[0], columns)
     frames = []
-    for chunk, report in uproot.iterate(trees, columns, step_size=step_size, library="pd", report=True):
-        ids = np.arange(report.global_entry_start, report.global_entry_stop, dtype=np.int64)
-        in_window = (chunk["fMassWindows"] & (1 << sp["mass_window_bit"])) != 0
-        chunk = chunk.assign(cand_id=ids, label=np.int8(UNKNOWN_LABEL))[in_window]
+    for chunk in iterate_candidates(trees, columns, step_size, id_offset=DATA_ID_OFFSET):
+        chunk = chunk[in_mass_window(chunk, sp)].assign(label=np.int8(UNKNOWN_LABEL))
         frames.append(to_model_frame(chunk, cfg["features"], cfg["meta_columns"]))
     if not frames:
         raise DataError("no candidates read")
@@ -75,6 +86,42 @@ def score_candidates(df, sessions, features):
     return df.assign(score=score)
 
 
+def training_overlap(manifest, input_files):
+    """True if `input_files` are exactly the real-data files of the sample, False if they share none.
+
+    Any other overlap (a subset, another order) would number the candidates differently from prepare,
+    so the candidates used in training could not be found; raise DataError.
+    """
+    used = manifest.get("data_input_files", [])
+    given = [str(f) for f in input_files]
+    if given == used:
+        return True
+    if set(given) & set(used):
+        raise DataError(
+            "the input shares files with the real data used in training, but not exactly the same list "
+            f"({used}); apply to exactly those files, or to files not used in training"
+        )
+    return False
+
+
+def mark_training_candidates(df, manifest, test_size, seed):
+    """Add `in_training` (candidate is in the training part of the sample: folds >= 0) and `test_part`
+    (cand_id hash puts it in the test part; computed for every candidate, in and out of the sidebands).
+
+    Candidates with test_part are a random test_size share of the data at every mass: use only them (and
+    scale counts by 1 / test_size) for a mass fit or significance that must not see training candidates.
+    """
+    used = []
+    for entry in manifest["bins"]:
+        sample, _ = read_sample(entry["file"], manifest["sample_hash"])
+        used.append(sample.loc[(sample["source"] == SOURCE_DATA) & (sample["fold"] >= 0), "cand_id"])
+    in_training = df["cand_id"].isin(pd.concat(used)).to_numpy()
+    test_part = is_background_test(df["cand_id"].to_numpy(), test_size, seed)
+    if (in_training & test_part).any():
+        raise DataError("a candidate is both in training and in the test part; samples and apply disagree")
+    return df.assign(in_training=in_training, test_part=test_part)
+
+
 def apply_model(trees, cfg, species, species_dir, model_name, name, input_files):
     """Score every candidate of `trees` with the exported model; write and return the applied Parquet path."""
     species_dir = Path(species_dir)
@@ -85,6 +132,9 @@ def apply_model(trees, cfg, species, species_dir, model_name, name, input_files)
     df = read_candidates(trees, cfg, species, cfg["input"]["step_size"])
     df = assign_pt_bins(df, manifest["pt_bins"])  # candidates outside the bins are not scored by O2 either
     df = score_candidates(df, sessions, features).drop(columns=["label"])
+    overlap = training_overlap(manifest, input_files)
+    if overlap:
+        df = mark_training_candidates(df, manifest, cfg["split"]["test_size"], cfg["split"]["random_state"])
 
     meta = {
         "model": model_name,
@@ -95,6 +145,8 @@ def apply_model(trees, cfg, species, species_dir, model_name, name, input_files)
         "pt_bins": manifest["pt_bins"],
         "onnx_sha256": [b["sha256"] for b in export_meta["bins"]],
         "input_files": [str(f) for f in input_files],
+        "training_overlap": overlap,
+        "test_size": cfg["split"]["test_size"],
     }
     table = pa.Table.from_pandas(df, preserve_index=False)
     table = table.replace_schema_metadata({**(table.schema.metadata or {}), APPLIED_META_KEY: json.dumps(meta)})

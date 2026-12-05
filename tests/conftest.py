@@ -44,6 +44,18 @@ def cfg():
     return load_yaml(REPO / "configs" / "cascade_analysis.yml")
 
 
+XI_SIDEBANDS = {"mass_column": "mass_xi", "pdg_mass": 1.32171, "dm_min": 0.020, "dm_max": 0.038}
+
+
+@pytest.fixture
+def sideband_cfg(cfg):
+    """Test config with the background from real-data sidebands of the Xi mass."""
+    cfg["classes"][0]["source"] = "data_sidebands"
+    cfg["input"]["data_files"] = ["../../data/real_data/AO2D_data.root"]
+    cfg["species"]["xi"]["sidebands"] = dict(XI_SIDEBANDS)
+    return cfg
+
+
 @pytest.fixture
 def hyperloop_file():
     path = Path(os.environ.get("CASCML_TEST_FILE", DEFAULT_TEST_FILE))
@@ -80,6 +92,7 @@ def make_sample():
             parts.append(part)
         df = pd.concat(parts, ignore_index=True)
         df["cand_id"] = np.arange(len(df), dtype=np.int64) * 3 + 7
+        df["source"] = np.int8(0)  # all from MC
         return df
 
     return make
@@ -89,8 +102,8 @@ def make_sample():
 def make_ao2d(tmp_path):
     """Factory: make_ao2d([[row, ...], [row, ...]]) writes one DF directory per list of rows."""
 
-    def make(dfs, drop=()):
-        path = tmp_path / "AO2D.root"
+    def make(dfs, drop=(), name="AO2D.root"):
+        path = tmp_path / name
         with uproot.recreate(path) as f:
             for i, rows in enumerate(dfs, start=1):
                 f[f"DF_{i}/O2camlcandidates"] = {

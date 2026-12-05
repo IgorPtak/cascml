@@ -6,7 +6,15 @@ from pathlib import Path
 
 import yaml
 
-from cascml.data import SAMPLE_COLUMNS_EXTRA, DataError, list_trees, prepare_species, resolve_inputs, write_samples
+from cascml.data import (
+    BKG_SOURCES,
+    SAMPLE_COLUMNS_EXTRA,
+    DataError,
+    list_trees,
+    prepare_species,
+    resolve_inputs,
+    write_samples,
+)
 from cascml.apply import apply_model
 from cascml.export import ExportError, export_species
 from cascml.validate import AUC_CI_METHODS, ValidationError, validate_model
@@ -146,9 +154,12 @@ def validate_analysis(cfg):
     classes = cfg["classes"]
     if not isinstance(classes, list) or [c.get("name") for c in classes if isinstance(c, dict)] != ["bkg", "signal"]:
         raise ConfigError("classes must be exactly [bkg, signal] in this order (index 1 = signal in ONNX output)")
-    for c in classes:
-        if c.get("source") != "mc":
-            raise ConfigError(f"class '{c['name']}': only source 'mc' is implemented, got {c.get('source')!r}")
+    if classes[1].get("source") != "mc":
+        raise ConfigError(f"class 'signal': only source 'mc' is implemented, got {classes[1].get('source')!r}")
+    bkg_source = classes[0].get("source")
+    if bkg_source not in BKG_SOURCES:
+        raise ConfigError(f"class 'bkg': source must be one of {', '.join(BKG_SOURCES)}, got {bkg_source!r}")
+    _validate_bkg_source(cfg, bkg_source)
 
     _require_fraction(cfg["split"].get("test_size"), "split.test_size")
     n_folds = cfg["split"].get("n_folds")
@@ -175,6 +186,33 @@ def validate_analysis(cfg):
     for wp in cfg["validation"].get("working_points", []):
         _require_fraction(wp, "validation.working_points")
             
+
+def _validate_bkg_source(cfg, bkg_source):
+    """input.data_files and species sidebands are required with background from data, forbidden with MC."""
+    data_files = cfg["input"].get("data_files")
+    if bkg_source == "mc":
+        if data_files is not None:
+            raise ConfigError("input.data_files is used only with class 'bkg' source 'data_sidebands'")
+        for sp_name, sp in cfg["species"].items():
+            if "sidebands" in sp:
+                raise ConfigError(f"species '{sp_name}': sidebands are used only with class 'bkg' source 'data_sidebands'")
+        return
+    if not isinstance(data_files, list) or not data_files:
+        raise ConfigError("class 'bkg' source 'data_sidebands' needs input.data_files (real-data AO2D files)")
+    for sp_name, sp in cfg["species"].items():
+        sb = sp.get("sidebands")
+        if not isinstance(sb, dict) or set(sb) != {"mass_column", "pdg_mass", "dm_min", "dm_max"}:
+            raise ConfigError(
+                f"species '{sp_name}': sidebands must map exactly mass_column, pdg_mass, dm_min, dm_max"
+            )
+        if sb["mass_column"] not in cfg["meta_columns"]:
+            raise ConfigError(f"species '{sp_name}': sidebands.mass_column {sb['mass_column']!r} is not a meta column")
+        numbers = [sb["pdg_mass"], sb["dm_min"], sb["dm_max"]]
+        if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in numbers):
+            raise ConfigError(f"species '{sp_name}': sidebands pdg_mass, dm_min, dm_max must be numbers")
+        if not 0 <= sb["dm_min"] < sb["dm_max"]:
+            raise ConfigError(f"species '{sp_name}': sidebands need 0 <= dm_min < dm_max, got {sb['dm_min']}, {sb['dm_max']}")
+
 
 def model_params_for(params, species):
     """Return XGBoost hyperparameters for `species`: defaults overridden by per_species."""
@@ -206,13 +244,27 @@ def run_prepare(args):
     else:
         input_files = resolve_inputs(cfg["input"]["files"], Path(args.config).parent)
     trees = list_trees(input_files, cfg["input"]["df_prefix"], cfg["input"]["tree"])
-    samples = {sp_name: prepare_species(trees, cfg, sp_name) for sp_name in cfg["species"]}
+    data_files, data_trees = [], None
+    if args.data_input:
+        if cfg["input"].get("data_files") is None:
+            raise ConfigError("--data-input needs class 'bkg' source 'data_sidebands' in the config")
+        data_files = resolve_inputs(args.data_input, Path.cwd())
+    elif cfg["input"].get("data_files"):
+        data_files = resolve_inputs(cfg["input"]["data_files"], Path(args.config).parent)
+    if set(data_files) & set(input_files):
+        raise ConfigError("the same file is given as MC input and as real-data input")
+    if data_files:
+        data_trees = list_trees(data_files, cfg["input"]["df_prefix"], cfg["input"]["tree"])
+    samples = {sp_name: prepare_species(trees, cfg, sp_name, data_trees) for sp_name in cfg["species"]}
     output_root = _output_root(args)
     manifests = {
-        sp_name: write_samples(df, cfg, sp_name, input_files, output_root) for sp_name, df in samples.items()
+        sp_name: write_samples(df, cfg, sp_name, input_files, output_root, data_files)
+        for sp_name, df in samples.items()
     }
     print(f"case: {cfg['case']}")
     print(f"input files ({len(input_files)}): {', '.join(str(f) for f in input_files)}")
+    if data_files:
+        print(f"real-data files, background from sidebands ({len(data_files)}): {', '.join(str(f) for f in data_files)}")
     print(f"trees: {len(trees)}")
     print(f"features ({len(cfg['features'])}): {', '.join(cfg['features'])}")
     for sp_name, sp in cfg["species"].items():
@@ -361,6 +413,10 @@ def main(argv=None):
     prepare.add_argument(
         "--input", nargs="+", metavar="FILE",
         help="override input.files from the config (paths relative to the current directory)",
+    )
+    prepare.add_argument(
+        "--data-input", nargs="+", metavar="FILE",
+        help="override input.data_files (real data for the sideband background; relative to the current directory)",
     )
     prepare.set_defaults(func=run_prepare)
 

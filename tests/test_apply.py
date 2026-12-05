@@ -7,9 +7,18 @@ import pytest
 import xgboost as xgb
 import yaml
 
-from cascml.apply import APPLIED_META_KEY, apply_model, applied_path
+from cascml.apply import APPLIED_META_KEY, apply_model, applied_path, training_overlap
 from cascml.cli import main
-from cascml.data import bin_dir_name, list_trees, read_manifest, write_samples
+from cascml.data import (
+    DATA_ID_OFFSET,
+    SOURCE_DATA,
+    DataError,
+    bin_dir_name,
+    is_background_test,
+    list_trees,
+    read_manifest,
+    write_samples,
+)
 from cascml.export import ExportError, export_species
 from cascml.train import feature_matrix, train_species
 
@@ -51,7 +60,7 @@ def test_apply_scores_every_candidate_like_the_trained_model(exported, data_file
 
     assert out == applied_path(exported, "m", "data")
     assert len(df) == 60  # the two candidates outside the window / bins are dropped
-    assert df["cand_id"].tolist() == list(range(60))
+    assert df["cand_id"].tolist() == [DATA_ID_OFFSET + i for i in range(60)]  # same rule as data in prepare
     assert df["score"].between(0, 1).all()
     assert "label" not in df.columns
 
@@ -67,6 +76,8 @@ def test_apply_scores_every_candidate_like_the_trained_model(exported, data_file
     assert meta["model"] == "m"
     assert meta["sample_hash"] == manifest["sample_hash"]
     assert meta["input_files"] == [str(data_file)]
+    assert meta["training_overlap"] is False
+    assert "in_training" not in df.columns  # files not used in training: every candidate is independent
 
 
 def test_apply_uses_cos_of_angles(exported, data_file, cfg):
@@ -98,3 +109,38 @@ def test_main_apply(exported, data_file, cfg, tmp_path, capsys):
     assert main(argv) == 0
     assert "candidates scored" in capsys.readouterr().out
     assert applied_path(exported, "m", "AO2D").is_file()  # default name: input file stem
+
+
+def test_apply_marks_candidates_used_in_training(cfg, tmp_path, make_sample, data_file):
+    # Sample whose background in bin 0 is the first 40 data candidates, split by the cand_id hash as prepare does.
+    test_size, seed = cfg["split"]["test_size"], cfg["split"]["random_state"]
+    df = make_sample(cfg, signal_shift=1.0)
+    rows = df.index[(df["pt_bin"] == 0) & (df["label"] == 0)][:40]
+    ids = DATA_ID_OFFSET + np.arange(40, dtype=np.int64)
+    test = is_background_test(ids, test_size, seed)
+    df.loc[rows, "cand_id"] = ids
+    df.loc[rows, "source"] = np.int8(SOURCE_DATA)
+    df.loc[rows, "is_test"] = test
+    df.loc[rows, "fold"] = np.where(test, -1, 1).astype(np.int8)
+    sdir = write_samples(df, cfg, "xi", [Path("/data/mc.root")], tmp_path, data_files=[data_file]).parent
+    train_species(sdir, PARAMS, "m", seed=42)
+    export_species(sdir, "m", cfg["export"]["onnx_dir_name"], opset=15, seed=0)
+
+    trees = list_trees([data_file], "DF_", "O2camlcandidates")
+    out, applied = apply_model(trees, cfg, "xi", sdir, "m", "data", [data_file])
+    # Only data candidates of the training part, from the sample, are marked; the test part is the same hash
+    # for every candidate, also outside the sample.
+    used = set(ids[~test])
+    assert applied["in_training"].tolist() == [c in used for c in applied["cand_id"]]
+    assert applied["test_part"].tolist() == is_background_test(applied["cand_id"], test_size, seed).tolist()
+    assert not (applied["in_training"] & applied["test_part"]).any()
+    assert json.loads(pq.read_schema(out).metadata[APPLIED_META_KEY])["training_overlap"] is True
+
+
+def test_training_overlap_needs_the_same_file_list():
+    manifest = {"data_input_files": ["/d/a.root", "/d/b.root"]}
+    assert training_overlap(manifest, [Path("/d/a.root"), Path("/d/b.root")]) is True
+    assert training_overlap(manifest, [Path("/d/c.root")]) is False
+    for files in ([Path("/d/a.root")], [Path("/d/b.root"), Path("/d/a.root")]):
+        with pytest.raises(DataError, match="exactly"):
+            training_overlap(manifest, files)
