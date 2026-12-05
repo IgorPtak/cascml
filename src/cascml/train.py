@@ -43,7 +43,7 @@ def trim_and_save(clf, path):
     return n_rounds_trained
 
 
-def train_species(species_dir, xgb_params, model_name, seed):
+def train_species(species_dir, xgb_params, model_name, seed, params_file=None):
     """Train one XGBClassifier per pT bin and write models/<model>/scores.parquet."""
     species_dir = Path(species_dir)
     if not (species_dir / "manifest.json").is_file():
@@ -119,6 +119,7 @@ def train_species(species_dir, xgb_params, model_name, seed):
         "features": features,
         "pt_bins": manifest["pt_bins"],
         "seed": seed,
+        "params_file": None if params_file is None else str(params_file),
         "params": params,
         "bins": bin_stats,
     }

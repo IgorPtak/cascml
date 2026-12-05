@@ -49,6 +49,10 @@ TOP_LEVEL_KEYS = {
     "export",
 }
 
+# Optional keys: may be absent from the analysis config.
+OPTIONAL_TOP_LEVEL_KEYS = {"model_params"}
+DEFAULT_MODEL_PARAMS = "model_params.yml"
+
 
 def load_yaml(path):
     """Load a YAML file into a dict, raising ConfigError on problems."""
@@ -69,13 +73,17 @@ def validate_analysis(cfg):
             "'mask_values' is forbidden: O2 passes raw sentinel values to the model, "
             "so replacing them with NaN in training breaks inference"
         )
-    unknown = set(cfg) - TOP_LEVEL_KEYS
+    unknown = set(cfg) - TOP_LEVEL_KEYS - OPTIONAL_TOP_LEVEL_KEYS
     if unknown:
         raise ConfigError(f"unknown top-level keys: {sorted(unknown)}")
     missing = TOP_LEVEL_KEYS - set(cfg)
     if missing:
         raise ConfigError(f"missing top-level keys: {sorted(missing)}")
     
+    model_params = cfg.get("model_params")
+    if model_params is not None and (not isinstance(model_params, str) or not model_params.strip()):
+        raise ConfigError("'model_params' must be a path to a YAML file (relative to the analysis config)")
+
     features = cfg["features"]
     if not isinstance(features, dict) or not features:
         raise ConfigError("'features' must be a non-empty mapping")
@@ -180,6 +188,14 @@ def model_params_for(params, species):
     return merged
 
 
+def model_params_path(args, cfg):
+    """Model params file for `cascml train`: -p from the command line, else the config's model_params,
+    else model_params.yml; config-relative paths are resolved against the analysis config directory."""
+    if args.params:
+        return Path(args.params).resolve()
+    return (Path(args.config).resolve().parent / cfg.get("model_params", DEFAULT_MODEL_PARAMS)).resolve()
+
+
 def run_prepare(args):
     """`cascml prepare`: validate the config, read AO2D files and write Parquet samples."""
     cfg = load_yaml(args.config)
@@ -238,14 +254,15 @@ def run_train(args):
     """`cascml train`: train XGBoost per species and pT bin and write scores.parquet."""
     cfg = load_yaml(args.config)
     validate_analysis(cfg)
-    params_path = args.params or (Path(args.config).resolve().parent / "model_params.yml")
+    params_path = model_params_path(args, cfg)
     params_cfg = load_yaml(params_path)
+    print(f"model params: {params_path}")
     output_root = _output_root(args)
     seed = cfg["split"]["random_state"]
     for sp_name in cfg["species"]:
         xgb_params = model_params_for(params_cfg, sp_name)
         species_dir = output_root / cfg["case"] / sp_name
-        out_path, stats = train_species(species_dir, xgb_params, args.model, seed)
+        out_path, stats = train_species(species_dir, xgb_params, args.model, seed, params_file=params_path)
         print(f"species {sp_name}, model {args.model}: {out_path}")
         for s in stats:
             spw = s["scale_pos_weight"]
@@ -339,7 +356,7 @@ def main(argv=None):
     train.add_argument("--model", required=True, help="model name (saved under models/<model>/)")
     train.add_argument(
         "-p", "--params",
-        help="model params YAML (default: model_params.yml next to the analysis config)",
+        help="model params YAML (default: the config's model_params key, else model_params.yml next to the config)",
     )
     train.set_defaults(func=run_train)
 

@@ -1,0 +1,15 @@
+# XGBoost hyperparameters for configs/xi_pbpb.yml (selected there by the model_params key).
+# Chosen on fold 0 (2026-12-04): depth 4 / learning rate 0.05 never converged (best_iteration at the cap
+# even with 1000 trees, same validation AUC); depth 6 / learning rate 0.1 stops early at ~100-330 trees.
+default:
+  n_estimators: 2000
+  max_depth: 6
+  learning_rate: 0.1
+  subsample: 0.8
+  colsample_bytree: 0.8
+  min_child_weight: 1
+  tree_method: hist
+  eval_metric: auc
+  early_stopping_rounds: 30
+  n_jobs: -1
+  scale_pos_weight: auto  # per pT bin: n_bkg / n_sig of the training folds

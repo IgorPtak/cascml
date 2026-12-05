@@ -381,6 +381,13 @@ def test_hash_depends_on_config_and_inputs(cfg):
     assert sample_hash(cfg, INPUTS) != base
 
 
+def test_hash_ignores_model_params(cfg):
+    # Choosing another hyperparameter file must not invalidate the samples.
+    base = sample_hash(cfg, INPUTS)
+    cfg["model_params"] = "model_params_other.yml"
+    assert sample_hash(cfg, INPUTS) == base
+
+
 def test_stale_sample_is_rejected(prepared, cfg, tmp_path):
     manifest = read_manifest(write_samples(prepared, cfg, "xi", INPUTS, tmp_path).parent)
     with pytest.raises(DataError, match="regenerate"):

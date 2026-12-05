@@ -231,8 +231,14 @@ def prepare_species(trees, cfg, species):
     return df
 
 
+# Config keys that do not change the samples; left out of sample_hash so that editing them does not
+# invalidate samples already on disk.
+NOT_IN_SAMPLE_HASH = ("model_params",)
+
+
 def sample_hash(cfg, input_files):
     """Short fingerprint of everything that determines the samples: analysis config and input files."""
+    cfg = {k: v for k, v in cfg.items() if k not in NOT_IN_SAMPLE_HASH}
     payload = json.dumps({"config": cfg, "inputs": [str(f) for f in input_files]}, sort_keys=True)
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
