@@ -15,9 +15,19 @@ from sklearn.model_selection import StratifiedKFold, train_test_split
 # Key under which cascml stores its metadata in the Parquet schema.
 PARQUET_META_KEY = b"cascml"
 # Bump when the sample columns or metadata change; read_sample rejects other versions.
-# 1: initial format, 2: cand_id column, 3: meta_columns, 4: bkg_fraction applies to the training part only.
-FORMAT_VERSION = 4
-SAMPLE_COLUMNS_EXTRA = ("pt", "charge", "label", "is_test", "fold", "cand_id")
+# 1: initial format, 2: cand_id column, 3: meta_columns, 4: bkg_fraction applies to the training part only,
+# 5: source column (background from real-data sidebands).
+FORMAT_VERSION = 5
+SAMPLE_COLUMNS_EXTRA = ("pt", "charge", "label", "is_test", "fold", "cand_id", "source")
+
+# `source` column: where a candidate comes from.
+SOURCE_MC = 0
+SOURCE_DATA = 1
+# Background source of the `classes` config: MC background or real-data mass sidebands.
+BKG_SOURCES = ("mc", "data_sidebands")
+# Added to the entry number of real-data candidates, so that their cand_id never equals an MC cand_id
+# (2**48 entries is far more than any input). The same rule is used by cascml apply.
+DATA_ID_OFFSET = 1 << 48
 
 
 class DataError(Exception):
@@ -59,14 +69,22 @@ def list_trees(files, df_prefix, tree):
     return paths
 
 
-def required_columns(cfg, species):
-    """Tree columns needed to build the sample for `species`."""
-    sp = cfg["species"][species]
+def candidate_columns(cfg):
+    """Tree columns of every candidate: features, meta columns, pt, charge, mass windows (no MC flags)."""
     columns = [spec["column"] for spec in cfg["features"].values()]
     columns += [spec["column"] for spec in cfg["meta_columns"].values()]
-    columns += list(BASE_COLUMNS)
-    columns += [sp["signal_flags"]["minus"], sp["signal_flags"]["plus"]]
-    return columns
+    return columns + list(BASE_COLUMNS)
+
+
+def required_columns(cfg, species):
+    """Tree columns needed to build the MC sample for `species`."""
+    sp = cfg["species"][species]
+    return candidate_columns(cfg) + [sp["signal_flags"]["minus"], sp["signal_flags"]["plus"]]
+
+
+def bkg_source(cfg):
+    """Background source from the classes config: 'mc' or 'data_sidebands'."""
+    return cfg["classes"][0]["source"]
 
 
 def check_columns(tree_path, columns):
@@ -77,12 +95,33 @@ def check_columns(tree_path, columns):
         raise DataError(f"{tree_path}: missing columns {missing}")
 
 
+def in_mass_window(chunk, sp):
+    """Candidates the tree creator flagged as inside the species mass window (bit of fMassWindows)."""
+    return (chunk["fMassWindows"] & (1 << sp["mass_window_bit"])) != 0
+
+
 def select_species(chunk, sp):
     """Keep candidates in the species mass window and add a 0/1 label."""
-    in_window = (chunk["fMassWindows"] & (1 << sp["mass_window_bit"])) != 0
-    chunk = chunk[in_window]
+    chunk = chunk[in_mass_window(chunk, sp)]
     label = chunk[sp["signal_flags"]["minus"]] | chunk[sp["signal_flags"]["plus"]]
     return chunk.assign(label=label.astype("int8"))
+
+
+def in_sidebands(mass, sidebands):
+    """Candidates with dm_min < |mass - pdg_mass| < dm_max (both sides of the peak)."""
+    dm = np.abs(np.asarray(mass, dtype=np.float64) - sidebands["pdg_mass"])
+    return (dm > sidebands["dm_min"]) & (dm < sidebands["dm_max"])
+
+
+def iterate_candidates(trees, columns, step_size, id_offset=0):
+    """Read `trees` chunk by chunk; every chunk gets cand_id = id_offset + global entry number.
+
+    The entry number counts over all input trees and is assigned before any selection, so it does not
+    depend on the chunk size or on the selection.
+    """
+    for chunk, report in uproot.iterate(trees, columns, step_size=step_size, library="pd", report=True):
+        ids = np.arange(report.global_entry_start, report.global_entry_stop, dtype=np.int64) + id_offset
+        yield chunk.assign(cand_id=ids)
 
 
 def to_model_frame(chunk, features, meta_columns=None):
@@ -144,21 +183,41 @@ def downsample_background(frame, fraction, test_size, seed):
     return frame[keep].reset_index(drop=True)
 
 
-def load_species(trees, cfg, species):
-    """Read all trees chunk by chunk and return the model frame for `species`."""
+def load_species(trees, cfg, species, data_trees=None):
+    """Read all trees chunk by chunk and return the model frame for `species`.
+
+    Background source 'mc': signal and background from the MC trees. Source 'data_sidebands': only the
+    signal is taken from MC; the background is every real-data candidate (`data_trees`) in the mass
+    sidebands of the species, with cand_id shifted by DATA_ID_OFFSET.
+    """
     sp = cfg["species"][species]
+    split = cfg["split"]
+    step_size = cfg["input"]["step_size"]
+    from_data = bkg_source(cfg) == "data_sidebands"
+
+    def finish(frame, source):
+        frame = frame.assign(source=np.int8(source))
+        return downsample_background(frame, sp.get("bkg_fraction", 1.0), split["test_size"], split["random_state"])
+
     columns = required_columns(cfg, species)
     check_columns(trees[0], columns)
-    split = cfg["split"]
     frames = []
-    for chunk, report in uproot.iterate(
-        trees, columns, step_size=cfg["input"]["step_size"], library="pd", report=True
-    ):
-        # Global entry number over all input trees, assigned before any selection.
-        ids = np.arange(report.global_entry_start, report.global_entry_stop, dtype=np.int64)
-        chunk = chunk.assign(cand_id=ids)
+    for chunk in iterate_candidates(trees, columns, step_size):
         frame = to_model_frame(select_species(chunk, sp), cfg["features"], cfg["meta_columns"])
-        frames.append(downsample_background(frame, sp.get("bkg_fraction", 1.0), split["test_size"], split["random_state"]))
+        if from_data:
+            frame = frame[frame["label"] == 1]  # MC background is not used
+        frames.append(finish(frame, SOURCE_MC))
+
+    if from_data:
+        if not data_trees:
+            raise DataError("background source 'data_sidebands' needs real-data input files (input.data_files)")
+        sidebands = sp["sidebands"]
+        columns = candidate_columns(cfg)
+        check_columns(data_trees[0], columns)
+        for chunk in iterate_candidates(data_trees, columns, step_size, id_offset=DATA_ID_OFFSET):
+            chunk = chunk[in_mass_window(chunk, sp)].assign(label=np.int8(0))
+            frame = to_model_frame(chunk, cfg["features"], cfg["meta_columns"])
+            frames.append(finish(frame[in_sidebands(frame[sidebands["mass_column"]], sidebands)], SOURCE_DATA))
     return pd.concat(frames, ignore_index=True)
 
 
@@ -221,11 +280,11 @@ def check_guards(df, edges, guards, species):
             )
 
 
-def prepare_species(trees, cfg, species):
+def prepare_species(trees, cfg, species, data_trees=None):
     """Full sample for `species`: selection, O2 features, pT bins, train/test/fold split, statistics guards."""
     edges = cfg["species"][species]["pt_bins"]
     split = cfg["split"]
-    df = assign_pt_bins(load_species(trees, cfg, species), edges)
+    df = assign_pt_bins(load_species(trees, cfg, species, data_trees), edges)
     df = split_train_test(df, split["test_size"], split["n_folds"], split["random_state"])
     check_guards(df, edges, cfg["guards"], species)
     return df
@@ -236,10 +295,11 @@ def prepare_species(trees, cfg, species):
 NOT_IN_SAMPLE_HASH = ("model_params",)
 
 
-def sample_hash(cfg, input_files):
-    """Short fingerprint of everything that determines the samples: analysis config and input files."""
+def sample_hash(cfg, input_files, data_files=()):
+    """Short fingerprint of everything that determines the samples: analysis config, MC and data input files."""
     cfg = {k: v for k, v in cfg.items() if k not in NOT_IN_SAMPLE_HASH}
-    payload = json.dumps({"config": cfg, "inputs": [str(f) for f in input_files]}, sort_keys=True)
+    inputs = {"inputs": [str(f) for f in input_files], "data_inputs": [str(f) for f in data_files]}
+    payload = json.dumps({"config": cfg, **inputs}, sort_keys=True)
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
@@ -247,13 +307,16 @@ def bin_dir_name(lo, hi):
     return f"pt_{lo:g}_{hi:g}"
 
 
-def write_samples(df, cfg, species, input_files, output_root):
-    """Write one Parquet file per pT bin and a manifest.json; return the manifest path."""
+def write_samples(df, cfg, species, input_files, output_root, data_files=()):
+    """Write one Parquet file per pT bin and a manifest.json; return the manifest path.
+
+    `input_files` are the MC files, `data_files` the real-data files of the sideband background (if any).
+    """
     edges = cfg["species"][species]["pt_bins"]
     features = list(cfg["features"])
     meta_columns = list(cfg["meta_columns"])
     species_dir = Path(output_root) / cfg["case"] / species
-    fingerprint = sample_hash(cfg, input_files)
+    fingerprint = sample_hash(cfg, input_files, data_files)
     bins = []
     for b in range(len(edges) - 1):
         lo, hi = edges[b], edges[b + 1]
@@ -268,6 +331,7 @@ def write_samples(df, cfg, species, input_files, output_root):
             "meta_columns": meta_columns,
             "sample_hash": fingerprint,
             "input_files": [str(f) for f in input_files],
+            "data_input_files": [str(f) for f in data_files],
         }
         part = df.loc[df["pt_bin"] == b, features + meta_columns + list(SAMPLE_COLUMNS_EXTRA)]
         table = pa.Table.from_pandas(part, preserve_index=False)
@@ -285,6 +349,8 @@ def write_samples(df, cfg, species, input_files, output_root):
         "pt_bins": edges,
         "bins": bins,
         "bkg_fraction": cfg["species"][species].get("bkg_fraction", 1.0),
+        "bkg_source": bkg_source(cfg),
+        "data_input_files": [str(f) for f in data_files],
     }
     manifest_path = species_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")

@@ -17,14 +17,18 @@ AO2D files are not in the repository. By default the config looks for them in `.
 ## Building samples
 
 ```bash
-uv run cascml prepare -c configs/cascade_analysis.yml [--input FILE.root ...] [--output DIR]
+uv run cascml prepare -c configs/cascade_analysis.yml [--input FILE.root ...] [--data-input FILE.root ...] [--output DIR]
 ```
 
-Output goes to `output/<case>/<species>/`: a `manifest.json` and one Parquet file per pT bin (12 features with O2 names and order, configured `meta_columns` such as invariant masses and centrality for physics checks, `pt`, `charge`, `label`, `is_test`, `fold`, `cand_id`).
+Output goes to `output/<case>/<species>/`: a `manifest.json` and one Parquet file per pT bin (12 features with O2 names and order, configured `meta_columns` such as invariant masses and centrality for physics checks, `pt`, `charge`, `label`, `is_test`, `fold`, `cand_id`, `source`).
 
 `fold` is -1 for the test set and 0…K-1 for stratified folds of the training part. `bkg_fraction` downsamples only the background of the training part; the test background is kept whole, so test metrics see the true signal-to-background ratio. Use the folds (e.g. `fold == 0`) for validation, tuning and choosing thresholds; use the test set only for the final measurement.
 
 `cand_id` identifies a candidate (its entry number over all input trees); join model scores to the sample on `cand_id`, never on row order.
+
+### Background from real-data sidebands
+
+With `classes: [{name: bkg, source: data_sidebands}, {name: signal, source: mc}]` (e.g. `configs/xi_pbpb_databkg.yml`) the signal comes from the MC files (`input.files`) and the background from real-data files (`input.data_files`, override with `--data-input`): every candidate of the species mass window with `dm_min < |mass - pdg_mass| < dm_max`, as set by `species.<species>.sidebands` (`mass_column` is a meta column). MC background is not used. `source` is 0 for MC and 1 for real data; real-data candidates get `cand_id = 2**48 + entry number` (`DATA_ID_OFFSET`), so they never share a `cand_id` with MC. Their test membership is the same `cand_id` hash as for MC background. The manifest records `bkg_source` and `data_input_files`; `sample_hash` covers both input lists.
 
 ```python
 from cascml.data import read_manifest, read_sample
@@ -67,7 +71,9 @@ Exports each pT bin to ONNX for `cascademlselection`, checks the tensor contract
 uv run cascml apply -c configs/xi_pbpb.yml --model MODEL --input DATA.root [...] [--name NAME] [--output DIR]
 ```
 
-Scores candidates of other `O2camlcandidates` files, e.g. real data from the tree creator with `processRealData`, with the exported ONNX files (the same files O2 would run; run `cascml export` first). Candidates of the species mass window inside the model pT bins get features computed as in `prepare`, then `score`. MC flag columns are not needed. Writes `output/<case>/<species>/models/<model>/applied/<NAME>.parquet` (features, meta columns, `pt`, `charge`, `pt_bin`, `cand_id`, `score`; default name: first input file name). `cand_id` numbers the candidates of these input files and is unrelated to the sample `cand_id`.
+Scores candidates of other `O2camlcandidates` files, e.g. real data from the tree creator with `processRealData`, with the exported ONNX files (the same files O2 would run; run `cascml export` first). Candidates of the species mass window inside the model pT bins get features computed as in `prepare`, then `score`. MC flag columns are not needed. Writes `output/<case>/<species>/models/<model>/applied/<NAME>.parquet` (features, meta columns, `pt`, `charge`, `pt_bin`, `cand_id`, `score`; default name: first input file name). `cand_id` is `2**48 +` the entry number over these input files, the rule `prepare` uses for real data.
+
+If the input files are exactly the `data_input_files` of the sample (background from their sidebands), two more columns are written and the metadata has `training_overlap: true`: `in_training` (the candidate is in the training part of the sample, folds >= 0) and `test_part` (the `cand_id` hash puts it in the test part; computed for every candidate, at every mass). For a mass fit or significance on these files use only `test_part` candidates and scale counts by `1 / test_size`: dropping only `in_training` candidates would empty the sidebands but not the peak. Input files that share only some files with the training data are rejected; files not used in training need no marking.
 
 ## Tests
 

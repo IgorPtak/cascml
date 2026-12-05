@@ -60,11 +60,13 @@ def test_delong_does_not_need_bootstrap_section(cfg):
         pytest.param(lambda c: xi(c).update(split_by_charge=True), "not implemented", id="split-by-charge-true"),
         pytest.param(lambda c: c["classes"].reverse(), r"\[bkg, signal\]", id="classes-order"),
         pytest.param(lambda c: c["classes"].pop(), r"\[bkg, signal\]", id="classes-single"),
+        pytest.param(lambda c: c["classes"][0].update(source="data"), "source must be one of", id="bkg-source"),
+        pytest.param(lambda c: c["classes"][1].update(source="data_sidebands"), "only source 'mc'", id="signal-source"),
         pytest.param(
-            lambda c: c["classes"][0].update(source="data_sidebands"),
-            "only source 'mc'",
-            id="classes-source",
+            lambda c: c["classes"][0].update(source="data_sidebands"), r"input\.data_files", id="sidebands-no-data"
         ),
+        pytest.param(lambda c: c["input"].update(data_files=["d.root"]), "used only with", id="data-files-with-mc"),
+        pytest.param(lambda c: xi(c).update(sidebands={}), "used only with", id="sidebands-with-mc"),
         pytest.param(lambda c: c["split"].update(test_size=1.0), r"split\.test_size", id="test-size-one"),
         pytest.param(lambda c: c["split"].update(test_size="0.3"), r"split\.test_size", id="test-size-str"),
         pytest.param(lambda c: c["split"].pop("n_folds"), r"split\.n_folds", id="n-folds-missing"),
@@ -137,6 +139,27 @@ def test_bkg_fraction_out_of_range(cfg, value):
     cfg["species"]["xi"]["bkg_fraction"] = value
     with pytest.raises(ConfigError, match="bkg_fraction"):
         validate_analysis(cfg)
+
+
+def test_sideband_config_passes(sideband_cfg):
+    validate_analysis(sideband_cfg)
+
+
+@pytest.mark.parametrize(
+    "mutate, message",
+    [
+        pytest.param(lambda c: xi(c).pop("sidebands"), "sidebands must map", id="missing"),
+        pytest.param(lambda c: xi(c)["sidebands"].pop("pdg_mass"), "sidebands must map", id="key-missing"),
+        pytest.param(lambda c: xi(c)["sidebands"].update(mass_column="mass_lambda"), "not a meta column", id="column"),
+        pytest.param(lambda c: xi(c)["sidebands"].update(dm_min="0.02"), "must be numbers", id="string"),
+        pytest.param(lambda c: xi(c)["sidebands"].update(dm_min=0.04), "dm_min < dm_max", id="order"),
+        pytest.param(lambda c: c["input"].update(data_files=[]), r"input\.data_files", id="no-files"),
+    ],
+)
+def test_invalid_sideband_config_raises(sideband_cfg, mutate, message):
+    mutate(sideband_cfg)
+    with pytest.raises(ConfigError, match=message):
+        validate_analysis(sideband_cfg)
 
 
 def test_model_params_key_is_optional_and_checked(cfg):

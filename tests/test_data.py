@@ -2,9 +2,14 @@ import numpy as np
 import pandas as pd
 import pytest
 import uproot
+import yaml
 
 from conftest import TREE_DEFAULTS
+from cascml.cli import main
 from cascml.data import (
+    DATA_ID_OFFSET,
+    SOURCE_DATA,
+    SOURCE_MC,
     FORMAT_VERSION,
     DataError,
     assign_pt_bins,
@@ -174,6 +179,32 @@ def test_load_species_reads_all_dfs(make_ao2d, cfg):
     assert list(out["cand_id"]) == [0, 2, 3]
 
 
+def test_load_species_takes_background_from_data_sidebands(make_ao2d, sideband_cfg):
+    cfg = sideband_cfg
+    # MC: signal is kept, MC background (entry 1) is not used.
+    mc = make_ao2d([[{"fIsXiMinus": True}, {"fMXi": 1.35}, {"fIsXiPlus": True, "fCharge": 1}]], name="mc.root")
+    # Data, |m - 1.32171|: 0 (peak), 0.030, 0.030 (sidebands), 0.050 (outside), 0.028 but Omega window only.
+    data = make_ao2d(
+        [[{"fMXi": 1.32171}, {"fMXi": 1.35171}, {"fMXi": 1.29171}],
+         [{"fMXi": 1.37171}, {"fMXi": 1.35, "fMassWindows": 2}]],
+        drop=("fIsXiMinus", "fIsXiPlus", "fIsOmegaMinus", "fIsOmegaPlus"),  # real data has no MC flags
+        name="data.root",
+    )
+    trees = list_trees([mc], "DF_", "O2camlcandidates")
+    data_trees = list_trees([data], "DF_", "O2camlcandidates")
+    out = load_species(trees, cfg, "xi", data_trees)
+    assert list(out["label"]) == [1, 1, 0, 0]
+    assert list(out["source"]) == [SOURCE_MC, SOURCE_MC, SOURCE_DATA, SOURCE_DATA]
+    # Data cand_id = offset + entry number in the data files, never equal to an MC cand_id.
+    assert list(out["cand_id"]) == [0, 2, DATA_ID_OFFSET + 1, DATA_ID_OFFSET + 2]
+
+
+def test_load_species_needs_data_files_for_sideband_background(make_ao2d, sideband_cfg):
+    mc = make_ao2d([[{"fIsXiMinus": True}]])
+    with pytest.raises(DataError, match="data_files"):
+        load_species(list_trees([mc], "DF_", "O2camlcandidates"), sideband_cfg, "xi")
+
+
 def test_load_species_reports_missing_column(make_ao2d, cfg):
     path = make_ao2d([[{}]], drop=("fCascRadius",))
     with pytest.raises(DataError, match="fCascRadius"):
@@ -340,6 +371,7 @@ def prepared(cfg):
         pt_bin=np.repeat(np.arange(n_bins, dtype=np.int8), 2),
         # Offset so that cand_id cannot be confused with the row number.
         cand_id=np.arange(rows, dtype=np.int64) + 100,
+        source=np.zeros(rows, dtype=np.int8),
     )
 
 
@@ -350,10 +382,11 @@ def test_samples_roundtrip(prepared, cfg, tmp_path):
     manifest = read_manifest(write_samples(prepared, cfg, "xi", INPUTS, tmp_path).parent)
     assert [b["file"].parent.parent.name for b in manifest["bins"]] == ["pt_0.5_1.5", "pt_1.5_3", "pt_3_10"]
     df, meta = read_sample(manifest["bins"][0]["file"], manifest["sample_hash"])
-    # Contract with other models: O2 feature order, meta columns, then pt, charge, label, is_test, fold, cand_id;
-    # no pt_bin. Meta columns are stored but never listed as features.
+    # Contract with other models: O2 feature order, meta columns, then pt, charge, label, is_test, fold, cand_id,
+    # source; no pt_bin. Meta columns are stored but never listed as features.
     meta_columns = list(cfg["meta_columns"])
-    assert list(df.columns) == list(cfg["features"]) + meta_columns + ["pt", "charge", "label", "is_test", "fold", "cand_id"]
+    extra = ["pt", "charge", "label", "is_test", "fold", "cand_id", "source"]
+    assert list(df.columns) == list(cfg["features"]) + meta_columns + extra
     assert manifest["features"] == list(cfg["features"]) and manifest["meta_columns"] == meta_columns
     assert df["cascradius"].dtype == np.float32 and df["label"].dtype == np.int8 and df["fold"].dtype == np.int8
     assert list(df["cand_id"]) == [100, 101] and df["cand_id"].dtype == np.int64
@@ -379,6 +412,21 @@ def test_hash_depends_on_config_and_inputs(cfg):
     assert sample_hash(cfg, ["/data/AO2D_2.root"]) != base
     cfg["split"]["random_state"] = 7
     assert sample_hash(cfg, INPUTS) != base
+
+
+def test_hash_depends_on_data_inputs(cfg):
+    base = sample_hash(cfg, INPUTS)
+    assert sample_hash(cfg, INPUTS, ["/data/real.root"]) != base
+    # Moving a file from MC to data inputs is a different sample.
+    assert sample_hash(cfg, [], INPUTS) != base
+
+
+def test_manifest_records_background_source(prepared, sideband_cfg, tmp_path):
+    data = ["/data/real.root"]
+    manifest = read_manifest(write_samples(prepared, sideband_cfg, "xi", INPUTS, tmp_path, data).parent)
+    assert manifest["bkg_source"] == "data_sidebands"
+    assert manifest["data_input_files"] == data
+    assert manifest["sample_hash"] == sample_hash(sideband_cfg, INPUTS, data)
 
 
 def test_hash_ignores_model_params(cfg):
@@ -456,3 +504,37 @@ def test_downsampling_spares_the_test_background(make_ao2d, cfg):
     assert set(bkg.loc[bkg["is_test"], "cand_id"]) == expected_test
     n_train_bkg = (~bkg["is_test"]).sum()
     assert n_train_bkg / (len(all_bkg_ids) - len(expected_test)) == pytest.approx(0.1, abs=0.03)
+
+
+def _sideband_inputs(make_ao2d, sideband_cfg, tmp_path):
+    """Config file with one pT bin, MC with 40 signal and 40 background candidates, data with 60 candidates
+    in the sidebands and 20 in the peak."""
+    cfg = sideband_cfg
+    cfg["species"]["xi"]["pt_bins"] = [0.5, 1.5]
+    cfg["guards"] = {"min_signal_train": 10, "min_signal_test": 5}
+    config = tmp_path / "analysis.yml"
+    config.write_text(yaml.safe_dump(cfg))
+    mc = make_ao2d([[{"fIsXiMinus": True}] * 40 + [{"fMXi": 1.35}] * 40], name="mc.root")
+    flags = ("fIsXiMinus", "fIsXiPlus", "fIsOmegaMinus", "fIsOmegaPlus")
+    data = make_ao2d([[{"fMXi": 1.35}] * 30 + [{"fMXi": 1.29}] * 30 + [{}] * 20], drop=flags, name="data.root")
+    return config, mc, data
+
+
+def test_main_prepare_with_data_sidebands(make_ao2d, sideband_cfg, tmp_path, capsys):
+    config, mc, data = _sideband_inputs(make_ao2d, sideband_cfg, tmp_path)
+    argv = ["prepare", "-c", str(config), "--input", str(mc), "--data-input", str(data), "--output", str(tmp_path)]
+    assert main(argv) == 0
+    assert "background from sidebands" in capsys.readouterr().out
+    manifest = read_manifest(tmp_path / sideband_cfg["case"] / "xi")
+    assert manifest["data_input_files"] == [str(data)]
+    df, _ = read_sample(manifest["bins"][0]["file"], manifest["sample_hash"])
+    assert (df.groupby("source")["label"].agg(["size", "sum"]).to_dict("list")) == {"size": [40, 60], "sum": [40, 0]}
+    bkg = df[df["source"] == SOURCE_DATA]
+    assert (bkg["is_test"] == is_background_test(bkg["cand_id"], 0.3, sideband_cfg["split"]["random_state"])).all()
+
+
+def test_main_prepare_rejects_same_file_as_mc_and_data(make_ao2d, sideband_cfg, tmp_path, capsys):
+    config, mc, _ = _sideband_inputs(make_ao2d, sideband_cfg, tmp_path)
+    argv = ["prepare", "-c", str(config), "--input", str(mc), "--data-input", str(mc), "--output", str(tmp_path)]
+    assert main(argv) == 1
+    assert "MC input and as real-data input" in capsys.readouterr().err
