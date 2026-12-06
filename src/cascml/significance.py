@@ -199,6 +199,10 @@ def load_applied(species_dir, model_name, name, mass_col):
     return data, 1.0, meta
 
 
+def significance_path(species_dir, model_name, name):
+    return applied_path(species_dir, model_name, name).with_name(f"{name}_significance.json")
+
+
 def significance_for_model(species_dir, model_name, name, cfg):
     """Significance scan of one model on the applied real-data file `name`; write JSON and plots.
 
@@ -222,6 +226,7 @@ def significance_for_model(species_dir, model_name, name, cfg):
         "sample_hash": manifest["sample_hash"],
         "applied": name,
         "input_files": applied_meta["input_files"],
+        "onnx_sha256": applied_meta["onnx_sha256"],  # ONNX files that produced the scores
         "pt_bins": manifest["pt_bins"],
         "count_scale": count_scale,
         "settings": {
@@ -234,7 +239,7 @@ def significance_for_model(species_dir, model_name, name, cfg):
         "best": _records(best),
         "curve": _records(curve),
     }
-    out = applied_path(species_dir, model_name, name).with_name(f"{name}_significance.json")
+    out = significance_path(species_dir, model_name, name)
     out.write_text(json.dumps(doc, indent=2) + "\n")
     plot_significance(doc).savefig(out.with_suffix(".png"), dpi=120)
     plot_mass_at_thresholds(data, doc).savefig(out.with_name(f"{name}_mass.png"), dpi=120)

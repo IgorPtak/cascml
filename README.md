@@ -88,7 +88,15 @@ Expected significance S/√(S+B) as a function of the score threshold, as `do_si
 - S(t) = N_ref × ε(t) / ε(t_ref): ε from the MC test signal; N_ref = data in the window − B at the reference cut t_ref keeping 99% of the MC signal (MLHEP takes the yield from FONLL instead);
 - thresholds scanned at MC signal efficiencies 0.50–0.995; the best is the maximum of the expected significance (`at_grid_edge` flags a maximum at the end of the scan). The measured significance, (window − B)/√window, is shown as a check.
 
-If the applied file is also the source of the training background (`training_overlap`), only its `test_part` candidates are used and counts are scaled by 1 / `test_size`. Writes `models/<model>/applied/<NAME>_significance.json` (`best`, `curve`, `settings`), `<NAME>_significance.png` and `<NAME>_mass.png` (data mass at the reference and the best cut with the sideband fit).
+If the applied file is also the source of the training background (`training_overlap`), only its `test_part` candidates are used and counts are scaled by 1 / `test_size`. Writes `models/<model>/applied/<NAME>_significance.json` (`best`, `curve`, `settings`), `<NAME>_significance.png` and `<NAME>_mass.png` (data mass at the reference and the best cut with the sideband fit). The JSON also records `onnx_sha256` of the ONNX files that produced the scores.
+
+## Thresholds for the analysis
+
+```bash
+uv run cascml thresholds -c configs/xi_pbpb_databkg.yml --model MODEL --name NAME [--output DIR]
+```
+
+`cascademlselection` only computes the scores, so the analysis needs the score cuts from a separate file. Writes `models/<model>/<onnx_dir_name>/thresholds.json` next to the ONNX files: per pT bin the threshold at the maximum expected significance of `cascml significance --name NAME`, with the ONNX file name and SHA-256, the MC signal efficiency, expected S, B and S/√(S+B), `at_grid_edge`; plus flat `pt_bins` and `thresholds` lists. Rule: keep a candidate of bin `[pt_lo, pt_hi)` if `score >= threshold`. Each threshold is a score of an MC candidate, so it is an exact `float32` value. Refused when the ONNX files changed after `cascml export` or when the significance was computed from scores of other ONNX files (run `apply` and `significance` again).
 
 ## Tests
 
