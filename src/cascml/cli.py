@@ -17,6 +17,7 @@ from cascml.data import (
 )
 from cascml.apply import apply_model
 from cascml.export import ExportError, export_species
+from cascml.significance import significance_for_model
 from cascml.validate import AUC_CI_METHODS, ValidationError, validate_model
 from cascml.train import train_species
 
@@ -369,6 +370,29 @@ def run_apply(args):
     return 0
 
 
+def run_significance(args):
+    """`cascml significance`: expected significance vs score threshold on an applied real-data file."""
+    cfg = load_yaml(args.config)
+    validate_analysis(cfg)
+    output_root = _output_root(args)
+    for sp_name in cfg["species"]:
+        path, doc = significance_for_model(output_root / cfg["case"] / sp_name, args.model, args.name, cfg)
+        print(f"species {sp_name}, model {args.model}, data {args.name}: {path}")
+        if doc["count_scale"] != 1:
+            print(f"  data file used in training: test part only, counts x {doc['count_scale']:.3g}")
+        edges = doc["pt_bins"]
+        for r in doc["best"]:
+            b = r["pt_bin"]
+            print(
+                f"  pT [{edges[b]}, {edges[b + 1]}): window ±{r['peak_half_window'] * 1e3:.1f} MeV; "
+                f"best score >= {r['threshold']:.4f} (MC signal eff {r['eff_signal']:.3f}): "
+                f"S {r['signal_expected']:.0f}, B {r['bkg']:.0f} ± {r['bkg_err']:.0f}, "
+                f"S/sqrt(S+B) {r['significance_expected']:.1f} (measured {r['significance_measured']:.1f})"
+                + (" [maximum at the edge of the scan]" if r["at_grid_edge"] else "")
+            )
+    return 0
+
+
 def _contains_key(obj, key):
     """Return True if `key` appears in any mapping nested anywhere in `obj`."""
     if isinstance(obj, dict):
@@ -449,6 +473,16 @@ def main(argv=None):
         "--name", help="name of the output file models/<model>/applied/<name>.parquet (default: first input file name)"
     )
     apply.set_defaults(func=run_apply)
+
+    significance = commands.add_parser(
+        "significance", parents=[common],
+        help="expected significance vs score threshold on real data scored by cascml apply",
+    )
+    significance.add_argument("--model", required=True, help="model name")
+    significance.add_argument(
+        "--name", required=True, help="applied file name, models/<model>/applied/<name>.parquet (cascml apply --name)"
+    )
+    significance.set_defaults(func=run_significance)
 
     args = parser.parse_args(argv)
     try:

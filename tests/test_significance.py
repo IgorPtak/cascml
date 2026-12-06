@@ -1,0 +1,194 @@
+import json
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import yaml
+
+from conftest import XI_SIDEBANDS
+from cascml.apply import APPLIED_META_KEY, applied_path
+from cascml.cli import main
+from cascml.data import SOURCE_DATA, write_samples
+from cascml.significance import (
+    MASS_BIN_WIDTH,
+    bkg_in_window,
+    count_peak_and_bkg,
+    fit_background,
+    fit_signal_peak,
+    mass_histogram,
+    sideband_bins,
+    signal_thresholds,
+    significance_for_model,
+    significance_scan,
+)
+from cascml.validate import ValidationError, scores_path, thresholds_for_efficiency, write_scores
+
+M = XI_SIDEBANDS["pdg_mass"]
+SB = XI_SIDEBANDS
+
+
+def test_fit_signal_peak_recovers_gaussian():
+    rng = np.random.default_rng(0)
+    mean, sigma = fit_signal_peak(rng.normal(M + 0.0003, 0.002, 50_000), M)
+    assert mean == pytest.approx(M + 0.0003, abs=5e-5)
+    assert sigma == pytest.approx(0.002, rel=0.03)
+
+
+def test_sideband_bins_are_inside_the_sidebands():
+    x, _ = mass_histogram([], SB)
+    assert x.size == 76  # +-38 MeV in 1 MeV bins
+    side = np.abs(x[sideband_bins(x, SB)])
+    assert side.min() == pytest.approx(0.0205) and side.max() == pytest.approx(0.0375)
+    assert sideband_bins(x, SB).sum() == 36  # 2 x 18 bins
+
+
+def test_bkg_in_window_of_a_constant_hand_computed():
+    # 10 candidates per 1 MeV bin over +-6 MeV: 120 candidates.
+    assert bkg_in_window(np.array([0.0, 10.0]), 0.006) == pytest.approx(120)
+    # A slope integrates to zero over a symmetric window.
+    assert bkg_in_window(np.array([2.0, 10.0]), 0.006) == pytest.approx(120)
+    assert bkg_in_window(None, 0.006) == 0.0
+
+
+def test_fit_background_is_unbiased_with_few_counts():
+    # 0.7 candidates per bin on average: a chi2 fit skipping empty bins would overestimate it.
+    rng = np.random.default_rng(1)
+    x, _ = mass_histogram([], SB)
+    x = x[sideband_bins(x, SB)]
+    estimates = [bkg_in_window(fit_background(x, rng.poisson(0.7, x.size)), 0.006) for _ in range(400)]
+    assert np.mean(estimates) == pytest.approx(0.7 * 12, rel=0.05)
+
+
+def toy_mass(n_bkg, n_sig, rng, sigma=0.002, slope=-0.3):
+    """Linear background in +-38 MeV (accept-reject) plus a Gaussian peak."""
+    m = rng.uniform(-0.038, 0.038, 3 * n_bkg)
+    keep = rng.uniform(size=m.size) < (1 + slope * m / 0.038) / (1 + abs(slope))
+    return np.concatenate([M + m[keep][:n_bkg], rng.normal(M, sigma, n_sig)])
+
+
+def test_count_peak_and_bkg_recovers_the_signal():
+    rng = np.random.default_rng(2)
+    mass = toy_mass(200_000, 20_000, rng)
+    c = count_peak_and_bkg(mass, SB, 0.006)
+    # All but 0.27% of the signal is within 3 sigma.
+    assert c["n_window"] - c["bkg"] == pytest.approx(20_000 * 0.9973, abs=4 * np.sqrt(c["n_window"]))
+
+
+def test_signal_thresholds_agree_with_working_points():
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame({"label": 1, "score": rng.uniform(size=999), "pt_bin": 0})
+    effs = [0.55, 0.7, 0.9]
+    expected = thresholds_for_efficiency(df, ["pt_bin"], effs)["threshold"].to_numpy()
+    assert np.array_equal(signal_thresholds(df["score"], effs), expected)
+
+
+def toy_scan_inputs(seed=4, n_bkg=300_000, n_sig=30_000):
+    """MC signal and data (signal + background) with scores: signal ~ Beta(8, 1), background ~ Beta(1, 3)."""
+    rng = np.random.default_rng(seed)
+    mc = pd.DataFrame({"pt_bin": 0, "mass_xi": rng.normal(M, 0.002, 50_000), "score": rng.beta(8, 1, 50_000)})
+    mass = toy_mass(n_bkg, n_sig, rng)
+    score = np.concatenate([rng.beta(1, 3, n_bkg), rng.beta(8, 1, n_sig)])
+    data = pd.DataFrame({"pt_bin": 0, "mass_xi": mass, "score": score})
+    return mc, data
+
+
+def test_significance_scan_expected_agrees_with_measured_and_truth():
+    mc, data = toy_scan_inputs()
+    curve, best = significance_scan(mc, data, SB, count_scale=1.0)
+    row = best.iloc[0]
+    assert row["peak_sigma"] == pytest.approx(0.002, rel=0.05)
+    # Signal at the reference cut: injected signal x 99% x 99.73% (3 sigma).
+    assert row["signal_ref"] == pytest.approx(30_000 * 0.99 * 0.9973, rel=0.03)
+    assert np.allclose(curve["significance_expected"], curve["significance_measured"], rtol=0.05)
+    assert row["significance_expected"] == curve["significance_expected"].max()
+    assert not row["at_grid_edge"]
+
+
+def test_significance_scan_scales_counts():
+    mc, data = toy_scan_inputs(n_bkg=100_000, n_sig=10_000)
+    curve1, _ = significance_scan(mc, data, SB, count_scale=1.0)
+    curve3, _ = significance_scan(mc, data, SB, count_scale=3.0)
+    for col in ("signal_expected", "bkg", "signal_measured"):
+        assert np.allclose(curve3[col], 3 * curve1[col])
+    assert np.allclose(curve3["significance_expected"], np.sqrt(3) * curve1["significance_expected"])
+
+
+@pytest.fixture
+def scored_sample(sideband_cfg, make_sample, tmp_path):
+    """Samples with background from data sidebands and scores of a model 'm'; return the species dir."""
+    df = make_sample(sideband_cfg, signal_shift=2.0, n_per_bin=4000)
+    rng = np.random.default_rng(0)
+    bkg = df["label"] == 0
+    side = rng.choice([-1, 1], size=len(df)) * rng.uniform(0.021, 0.037, size=len(df))
+    df["mass_xi"] = np.where(bkg, M + side, rng.normal(M, 0.002, len(df))).astype(np.float32)
+    df.loc[bkg, "source"] = np.int8(SOURCE_DATA)
+    sdir = write_samples(df, sideband_cfg, "xi", ["/data/mc.root"], tmp_path, ["/data/real.root"]).parent
+    score = 1 / (1 + np.exp(-df[list(sideband_cfg["features"])].sum(axis=1) / 4))
+    manifest = json.loads((sdir / "manifest.json").read_text())
+    write_scores(scores_path(sdir, "m"), df["cand_id"], score, manifest["sample_hash"], "m")
+    return sdir
+
+
+def write_applied(sdir, data, overlap):
+    meta = {"training_overlap": overlap, "test_size": 0.3, "input_files": ["/data/real.root"]}
+    table = pa.Table.from_pandas(data, preserve_index=False)
+    table = table.replace_schema_metadata({**table.schema.metadata, APPLIED_META_KEY: json.dumps(meta)})
+    path = applied_path(sdir, "m", "data")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, path)
+
+
+def toy_applied(n_bins=3, seed=5):
+    rng = np.random.default_rng(seed)
+    parts = []
+    for b in range(n_bins):
+        n_bkg, n_sig = 60_000, 6_000
+        parts.append(pd.DataFrame({
+            "pt_bin": np.int8(b), "mass_xi": toy_mass(n_bkg, n_sig, rng).astype(np.float32),
+            "score": np.concatenate([rng.beta(1, 3, n_bkg), rng.beta(8, 1, n_sig)]),
+        }))
+    data = pd.concat(parts, ignore_index=True)
+    return data.assign(test_part=rng.uniform(size=len(data)) < 0.3)
+
+
+def test_significance_for_model_uses_only_the_test_part_of_training_data(scored_sample, sideband_cfg):
+    data = toy_applied()
+    # Candidates outside the test part get a huge fake peak: it must not show up.
+    data.loc[~data["test_part"] & (data.index % 3 == 0), "mass_xi"] = np.float32(M)
+    write_applied(scored_sample, data, overlap=True)
+    out, doc = significance_for_model(scored_sample, "m", "data", sideband_cfg)
+    assert doc["count_scale"] == pytest.approx(1 / 0.3)
+    assert out.is_file() and out.with_suffix(".png").is_file() and out.with_name("data_mass.png").is_file()
+    assert len(doc["best"]) == 3
+    # Injected 6000 signal per bin in the whole file with score ~ Beta(8, 1): P(score >= t) = 1 - t**8.
+    # The test part scaled back gives the same within errors.
+    for r in doc["best"]:
+        expected = 6000 * (1 - r["ref_threshold"] ** 8) * 0.9973
+        assert r["signal_ref"] == pytest.approx(expected, rel=0.1)
+
+
+def test_significance_for_model_without_overlap_uses_everything(scored_sample, sideband_cfg):
+    write_applied(scored_sample, toy_applied().drop(columns="test_part"), overlap=False)
+    _, doc = significance_for_model(scored_sample, "m", "data", sideband_cfg)
+    assert doc["count_scale"] == 1.0
+
+
+def test_significance_needs_applied_file_and_sidebands(scored_sample, sideband_cfg):
+    with pytest.raises(ValidationError, match="cascml apply"):
+        significance_for_model(scored_sample, "m", "data", sideband_cfg)
+    write_applied(scored_sample, toy_applied(), overlap=True)
+    del sideband_cfg["species"]["xi"]["sidebands"]
+    with pytest.raises(ValidationError, match="sidebands"):
+        significance_for_model(scored_sample, "m", "data", sideband_cfg)
+
+
+def test_main_significance(scored_sample, sideband_cfg, tmp_path, capsys):
+    write_applied(scored_sample, toy_applied(), overlap=True)
+    config = tmp_path / "analysis.yml"
+    config.write_text(yaml.safe_dump(sideband_cfg))
+    argv = ["significance", "-c", str(config), "--output", str(tmp_path), "--model", "m", "--name", "data"]
+    assert main(argv) == 0
+    out = capsys.readouterr().out
+    assert "test part only" in out and "S/sqrt(S+B)" in out
