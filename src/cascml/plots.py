@@ -127,6 +127,64 @@ def plot_mass_sculpting(df, doc, n_bins=40):
     return fig
 
 
+def plot_significance(doc):
+    """Expected (line) and measured (points) significance vs MC signal efficiency per pT bin, with the best threshold."""
+    edges = doc["pt_bins"]
+    n = len(edges) - 1
+    fig = Figure(figsize=(5 * n, 4.5), layout="constrained")
+    axes = np.atleast_1d(fig.subplots(1, n))
+    best = {row["pt_bin"]: row for row in doc["best"]}
+    for b, ax in enumerate(axes):
+        rows = [r for r in doc["curve"] if r["pt_bin"] == b]
+        eff = [r["eff_signal"] for r in rows]
+        ax.plot(eff, [r["significance_expected"] for r in rows], color="tab:blue",
+                label=r"expected: $N_\mathrm{ref}\,\varepsilon/\varepsilon_\mathrm{ref}$ vs B fit")
+        ax.plot(eff, [r["significance_measured"] for r in rows], ".", ms=3, color="black",
+                label="measured: (window - B) / sqrt(window)")
+        if b in best:
+            r = best[b]
+            ax.axvline(r["eff_signal"], ls=":", color="black", lw=0.8,
+                       label=f"best: score ≥ {r['threshold']:.3f} (eff {r['eff_signal']:.1%})\n"
+                             f"S {r['signal_expected']:.0f}, B {r['bkg']:.0f}"
+                             + (f", S/B {r['s_over_b']:.1f}" if r["s_over_b"] is not None else ""))
+        ax.set(xlabel="MC signal efficiency", ylabel=r"$S/\sqrt{S+B}$", title=_bin_label(edges, b))
+        ax.legend(fontsize="x-small", loc="lower center")
+    return fig
+
+
+def plot_mass_at_thresholds(data, doc):
+    """Real-data mass in the window +- dm_max per pT bin: at the reference cut and at the best threshold,
+    with the background fitted to the sidebands; peak window and sidebands shaded."""
+    from cascml.significance import count_peak_and_bkg, mass_histogram  # avoid an import cycle
+
+    edges = doc["pt_bins"]
+    sb = doc["settings"]["sidebands"]
+    m0, mass_col = sb["pdg_mass"], sb["mass_column"]
+    n = len(edges) - 1
+    fig = Figure(figsize=(5 * n, 5.4), layout="constrained")
+    axes = np.atleast_1d(fig.subplots(1, n))
+    for b, ax in enumerate(axes):
+        r = next(row for row in doc["best"] if row["pt_bin"] == b)
+        d = data[data["pt_bin"] == b]
+        half = r["peak_half_window"]
+        for t, color, name in ((r["ref_threshold"], "grey", "reference"), (r["threshold"], "tab:blue", "best")):
+            mass = d.loc[d["score"] >= t, mass_col].to_numpy()
+            x, counts = mass_histogram(mass, sb)
+            c = count_peak_and_bkg(mass, sb, half)
+            s = (c["n_window"] - c["bkg"])
+            ax.step(m0 + x, counts, where="mid", color=color,
+                    label=f"{name}: score ≥ {t:.3f}, S {s:.0f}, B {c['bkg']:.0f} (this sample)")
+            if c["coef"] is not None:
+                ax.plot(m0 + x, np.polyval(c["coef"], x * 1e3), ls=":", color=color, lw=1)
+        ax.axvspan(m0 - half, m0 + half, color="grey", alpha=0.15)
+        for sign in (-1, 1):
+            ax.axvspan(m0 + sign * sb["dm_min"], m0 + sign * sb["dm_max"], color="tab:red", alpha=0.07)
+        ax.set(xlabel=MASS_LABELS.get(doc["species"], mass_col), ylabel=f"candidates / {doc['settings']['mass_bin_width'] * 1e3:g} MeV",
+               yscale="log", title=_bin_label(edges, b))
+        ax.legend(fontsize="x-small", loc="upper center", bbox_to_anchor=(0.5, -0.16))
+    return fig
+
+
 PLOTS = {
     "roc": plot_roc,
     "score_train_test": plot_score_train_test,
