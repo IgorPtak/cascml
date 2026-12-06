@@ -18,6 +18,7 @@ from cascml.data import (
 from cascml.apply import apply_model
 from cascml.export import ExportError, export_species
 from cascml.significance import significance_for_model
+from cascml.thresholds import thresholds_for_model
 from cascml.validate import AUC_CI_METHODS, ValidationError, validate_model
 from cascml.train import train_species
 
@@ -393,6 +394,25 @@ def run_significance(args):
     return 0
 
 
+def run_thresholds(args):
+    """`cascml thresholds`: score thresholds for the analysis from the significance optimum, next to the ONNX files."""
+    cfg = load_yaml(args.config)
+    validate_analysis(cfg)
+    output_root = _output_root(args)
+    for sp_name in cfg["species"]:
+        species_dir = output_root / cfg["case"] / sp_name
+        path, doc = thresholds_for_model(species_dir, args.model, args.name, cfg["export"]["onnx_dir_name"])
+        print(f"species {sp_name}, model {args.model}, from {args.name}: {path}")
+        for b in doc["bins"]:
+            print(
+                f"  pT [{b['pt_lo']}, {b['pt_hi']}): score >= {b['threshold']:.4f} "
+                f"(MC signal eff {b['mc_signal_efficiency']:.3f}, S/sqrt(S+B) {b['significance_expected']:.1f}) "
+                f"{b['onnx_file']}"
+                + (" [maximum at the edge of the scan]" if b["at_grid_edge"] else "")
+            )
+    return 0
+
+
 def _contains_key(obj, key):
     """Return True if `key` appears in any mapping nested anywhere in `obj`."""
     if isinstance(obj, dict):
@@ -483,6 +503,16 @@ def main(argv=None):
         "--name", required=True, help="applied file name, models/<model>/applied/<name>.parquet (cascml apply --name)"
     )
     significance.set_defaults(func=run_significance)
+
+    thresholds = commands.add_parser(
+        "thresholds", parents=[common],
+        help="write the score thresholds at the significance optimum next to the ONNX files",
+    )
+    thresholds.add_argument("--model", required=True, help="model name")
+    thresholds.add_argument(
+        "--name", required=True, help="applied file whose significance gives the thresholds (cascml significance --name)"
+    )
+    thresholds.set_defaults(func=run_thresholds)
 
     args = parser.parse_args(argv)
     try:

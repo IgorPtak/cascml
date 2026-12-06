@@ -11,6 +11,7 @@ from conftest import XI_SIDEBANDS
 from cascml.apply import APPLIED_META_KEY, applied_path
 from cascml.cli import main
 from cascml.data import SOURCE_DATA, write_samples
+from cascml.export import onnx_file_name, sha256
 from cascml.significance import (
     MASS_BIN_WIDTH,
     bkg_in_window,
@@ -23,6 +24,7 @@ from cascml.significance import (
     significance_for_model,
     significance_scan,
 )
+from cascml.thresholds import THRESHOLDS_FILE, thresholds_for_model
 from cascml.validate import ValidationError, scores_path, thresholds_for_efficiency, write_scores
 
 M = XI_SIDEBANDS["pdg_mass"]
@@ -131,8 +133,9 @@ def scored_sample(sideband_cfg, make_sample, tmp_path):
     return sdir
 
 
-def write_applied(sdir, data, overlap):
-    meta = {"training_overlap": overlap, "test_size": 0.3, "input_files": ["/data/real.root"]}
+def write_applied(sdir, data, overlap, onnx_sha256=("a", "b", "c")):
+    meta = {"training_overlap": overlap, "test_size": 0.3, "input_files": ["/data/real.root"],
+            "onnx_sha256": list(onnx_sha256)}
     table = pa.Table.from_pandas(data, preserve_index=False)
     table = table.replace_schema_metadata({**table.schema.metadata, APPLIED_META_KEY: json.dumps(meta)})
     path = applied_path(sdir, "m", "data")
@@ -192,3 +195,70 @@ def test_main_significance(scored_sample, sideband_cfg, tmp_path, capsys):
     assert main(argv) == 0
     out = capsys.readouterr().out
     assert "test part only" in out and "S/sqrt(S+B)" in out
+
+
+def fake_export(sdir):
+    """Stand-in for cascml export: one small file per pT bin and export_meta.json; return the SHA-256 list."""
+    manifest = json.loads((sdir / "manifest.json").read_text())
+    onnx_dir = sdir / "models" / "m" / "onnx"
+    onnx_dir.mkdir(parents=True, exist_ok=True)
+    records = []
+    for entry in manifest["bins"]:
+        path = onnx_dir / onnx_file_name("xi", entry["pt_lo"], entry["pt_hi"])
+        path.write_bytes(f"model {entry['pt_lo']}".encode())
+        records.append({"pt_lo": entry["pt_lo"], "pt_hi": entry["pt_hi"], "file": path.name, "sha256": sha256(path)})
+    meta = {"sample_hash": manifest["sample_hash"], "signal_output": "last output tensor, column 1", "bins": records}
+    (onnx_dir / "export_meta.json").write_text(json.dumps(meta))
+    return [r["sha256"] for r in records]
+
+
+@pytest.fixture
+def significance_done(scored_sample, sideband_cfg):
+    """Exported (fake) ONNX files, applied file scored with them and its significance; return the species dir."""
+    write_applied(scored_sample, toy_applied(), overlap=True, onnx_sha256=fake_export(scored_sample))
+    significance_for_model(scored_sample, "m", "data", sideband_cfg)
+    return scored_sample
+
+
+def test_thresholds_are_the_significance_optimum(significance_done):
+    out, doc = thresholds_for_model(significance_done, "m", "data", "onnx")
+    assert out == significance_done / "models" / "m" / "onnx" / THRESHOLDS_FILE
+    sig = json.loads((out.parent.parent / "applied" / "data_significance.json").read_text())
+    assert doc["thresholds"] == [r["threshold"] for r in sig["best"]]
+    assert json.loads(out.read_text()) == doc
+    assert [b["onnx_file"] for b in doc["bins"]] == ["xi_pt_0.5_1.5.onnx", "xi_pt_1.5_3.onnx", "xi_pt_3_10.onnx"]
+    assert [b["sha256"] for b in doc["bins"]] == sig["onnx_sha256"]
+    assert doc["pt_bins"] == [0.5, 1.5, 3.0, 10.0] and "score >= threshold" in doc["rule"]
+
+
+def test_thresholds_need_the_significance(scored_sample):
+    fake_export(scored_sample)
+    with pytest.raises(ValidationError, match="cascml significance --name data"):
+        thresholds_for_model(scored_sample, "m", "data", "onnx")
+
+
+def test_thresholds_refuse_a_changed_onnx_file(significance_done):
+    (significance_done / "models" / "m" / "onnx" / "xi_pt_1.5_3.onnx").write_bytes(b"other model")
+    with pytest.raises(ValidationError, match="changed after cascml export"):
+        thresholds_for_model(significance_done, "m", "data", "onnx")
+
+
+def test_thresholds_refuse_scores_from_other_onnx_files(significance_done):
+    # A new export after the significance: the files are consistent with export_meta.json,
+    # but the scores behind the significance came from the old ones.
+    onnx_dir = significance_done / "models" / "m" / "onnx"
+    (onnx_dir / "xi_pt_1.5_3.onnx").write_bytes(b"retrained model")
+    meta = json.loads((onnx_dir / "export_meta.json").read_text())
+    meta["bins"][1]["sha256"] = sha256(onnx_dir / "xi_pt_1.5_3.onnx")
+    (onnx_dir / "export_meta.json").write_text(json.dumps(meta))
+    with pytest.raises(ValidationError, match="not computed with the current ONNX files"):
+        thresholds_for_model(significance_done, "m", "data", "onnx")
+
+
+def test_main_thresholds(significance_done, sideband_cfg, tmp_path, capsys):
+    config = tmp_path / "analysis.yml"
+    config.write_text(yaml.safe_dump(sideband_cfg))
+    argv = ["thresholds", "-c", str(config), "--output", str(tmp_path), "--model", "m", "--name", "data"]
+    assert main(argv) == 0
+    out = capsys.readouterr().out
+    assert "thresholds.json" in out and "score >= " in out and "xi_pt_3_10.onnx" in out
