@@ -20,9 +20,9 @@ AO2D files are not in the repository. By default the config looks for them in `.
 uv run cascml prepare -c configs/cascade_analysis.yml [--input FILE.root ...] [--data-input FILE.root ...] [--output DIR]
 ```
 
-Output goes to `output/<case>/<species>/`: a `manifest.json` and one Parquet file per pT bin (12 features with O2 names and order, configured `meta_columns` such as invariant masses and centrality for physics checks, `pt`, `charge`, `label`, `is_test`, `fold`, `cand_id`, `source`).
+Output goes to `output/<case>/<species>/`: a `manifest.json` and one Parquet file per pT bin (12 features with O2 names and order, configured `meta_columns` such as invariant masses and centrality for physics checks, `pt`, `charge`, `label`, `is_test`, `fold`, `cand_id`, `event_id`, `source`).
 
-`fold` is -1 for the test set and 0…K-1 for stratified folds of the training part. `bkg_fraction` downsamples only the background of the training part; the test background is kept whole, so test metrics see the true signal-to-background ratio. Use the folds (e.g. `fold == 0`) for validation, tuning and choosing thresholds; use the test set only for the final measurement.
+`fold` is -1 for the test set and 0…K-1 for folds of the training part. Signal is split candidate by candidate (exact shares). Background is split by collision: test and fold come from a hash of `event_id`, so candidates of one collision, which share V0s and bachelors, never sit on both sides of a train/validation/test boundary. `event_id` is the `cand_id` of the first entry of a run of equal `split.event_column` (e.g. `fCentrality`: the tree creator writes a collision's candidates in a row; the trees have no collision index); without `event_column` every candidate is its own event. `bkg_fraction` downsamples only the background of folds 1…K-1; test and fold 0 are kept whole, so test metrics see the true signal-to-background ratio and fold 0 stays a fixed share of the data. Use the folds (e.g. `fold == 0`) for validation, tuning and choosing thresholds; use the test set only for the final measurement.
 
 `cand_id` identifies a candidate (its entry number over all input trees); join model scores to the sample on `cand_id`, never on row order.
 
@@ -45,7 +45,7 @@ for entry in m["bins"]:
 uv run cascml train -c configs/cascade_analysis.yml --model MODEL [-p configs/model_params.yml] [--output DIR]
 ```
 
-Trains one XGBoost classifier per pT bin on `float32` feature matrices (`fold > 0` for training, `fold == 0` for early stopping, `scale_pos_weight: auto` resolved per bin). Writes trimmed `model.ubj` per bin, `scores.parquet`, and `train_meta.json` under `output/<case>/<species>/models/<model>/`.
+Trains one XGBoost classifier per pT bin on `float32` feature matrices (`fold > 0` for training, `fold == 0` for early stopping, `scale_pos_weight: auto` resolved per bin). The model params may set `max_bkg_per_signal: k` (read by cascml, not passed to XGBoost): the training background is thinned to at most k × signal by a hash of `cand_id`; samples are not changed. Writes trimmed `model.ubj` per bin, `scores.parquet`, and `train_meta.json` under `output/<case>/<species>/models/<model>/`.
 
 Hyperparameters come from, in this order: the `-p` file; the file named by the optional `model_params` key of the analysis config (relative to the config, e.g. `model_params: model_params_xi_pbpb.yml`); `model_params.yml` next to the config. In that file, `default` is overridden by `per_species.<species>`. The `model_params` key is not part of `sample_hash`, so changing it does not require `cascml prepare` again. The file used is recorded as `params_file` in `train_meta.json`.
 
@@ -73,7 +73,7 @@ uv run cascml apply -c configs/xi_pbpb.yml --model MODEL --input DATA.root [...]
 
 Scores candidates of other `O2camlcandidates` files, e.g. real data from the tree creator with `processRealData`, with the exported ONNX files (the same files O2 would run; run `cascml export` first). Candidates of the species mass window inside the model pT bins get features computed as in `prepare`, then `score`. MC flag columns are not needed. Writes `output/<case>/<species>/models/<model>/applied/<NAME>.parquet` (features, meta columns, `pt`, `charge`, `pt_bin`, `cand_id`, `score`; default name: first input file name). `cand_id` is `2**48 +` the entry number over these input files, the rule `prepare` uses for real data.
 
-If the input files are exactly the `data_input_files` of the sample (background from their sidebands), two more columns are written and the metadata has `training_overlap: true`: `in_training` (the candidate is in the training part of the sample, folds >= 0) and `test_part` (the `cand_id` hash puts it in the test part; computed for every candidate, at every mass). For a mass fit or significance on these files use only `test_part` candidates and scale counts by `1 / test_size`: dropping only `in_training` candidates would empty the sidebands but not the peak. Input files that share only some files with the training data are rejected; files not used in training need no marking.
+If the input files are exactly the `data_input_files` of the sample (background from their sidebands), two more columns are written and the metadata has `training_overlap: true`: `in_training` (the candidate is in the training part of the sample, folds >= 0), `test_part` and `in_validation` (the `event_id` hash puts its collision in the test part / fold 0; the rule `prepare` used, computed for every candidate, at every mass). apply checks that the samples follow this rule and number the collisions the same way. For a mass fit or significance on these files use only `test_part` candidates and scale counts by `1 / test_size`: dropping only `in_training` candidates would empty the sidebands but not the peak. Input files that share only some files with the training data are rejected; files not used in training need no marking.
 
 ## Significance on real data
 
@@ -88,7 +88,7 @@ Expected significance S/√(S+B) as a function of the score threshold, as `do_si
 - S(t) = N_ref × ε(t) / ε(t_ref): ε from the MC test signal; N_ref = data in the window − B at the reference cut t_ref keeping 99% of the MC signal (MLHEP takes the yield from FONLL instead);
 - thresholds scanned at MC signal efficiencies 0.50–0.995; the best is the maximum of the expected significance (`at_grid_edge` flags a maximum at the end of the scan). The measured significance, (window − B)/√window, is shown as a check.
 
-If the applied file is also the source of the training background (`training_overlap`), only its `test_part` candidates are used and counts are scaled by 1 / `test_size`. Writes `models/<model>/applied/<NAME>_significance.json` (`best`, `curve`, `settings`), `<NAME>_significance.png` and `<NAME>_mass.png` (data mass at the reference and the best cut with the sideband fit). The JSON also records `onnx_sha256` of the ONNX files that produced the scores.
+If the applied file is also the source of the training background (`training_overlap`), thresholds are chosen on its `in_validation` candidates (scale 1 / validation share) and measured on `test_part` (scale 1 / `test_size`); files not used in training are split in halves by collision. Writes `models/<model>/applied/<NAME>_significance.json` (`best`, `curve`, `settings`), `<NAME>_significance.png` and `<NAME>_mass.png` (data mass at the reference and the best cut with the sideband fit). The JSON also records `onnx_sha256` of the ONNX files that produced the scores.
 
 ## Thresholds for the analysis
 

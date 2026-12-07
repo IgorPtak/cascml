@@ -92,6 +92,7 @@ def make_sample():
             parts.append(part)
         df = pd.concat(parts, ignore_index=True)
         df["cand_id"] = np.arange(len(df), dtype=np.int64) * 3 + 7
+        df["event_id"] = df["cand_id"]  # every candidate its own collision (no split.event_column)
         df["source"] = np.int8(0)  # all from MC
         return df
 

@@ -14,7 +14,9 @@ from cascml.data import (
     DataError,
     assign_pt_bins,
     check_guards,
+    background_fold,
     downsample_background,
+    event_ids,
     is_background_test,
     list_trees,
     load_species,
@@ -145,17 +147,17 @@ def test_required_columns(cfg):
 
 
 def test_model_frame_columns_and_types(cfg):
-    chunk = pd.DataFrame({col: [default] for col, (_, default) in TREE_DEFAULTS.items()}).assign(label=1, cand_id=0)
+    chunk = pd.DataFrame({col: [default] for col, (_, default) in TREE_DEFAULTS.items()}).assign(label=1, cand_id=0, event_id=0)
     out = to_model_frame(chunk, cfg["features"], cfg["meta_columns"])
     meta = list(cfg["meta_columns"])
-    assert list(out.columns) == list(cfg["features"]) + meta + ["pt", "charge", "label", "cand_id"]
+    assert list(out.columns) == list(cfg["features"]) + meta + ["pt", "charge", "label", "cand_id", "event_id"]
     assert all(out[name].dtype == np.float32 for name in list(cfg["features"]) + meta)
     assert out["centrality"][0] == np.float32(50.0)
 
 
 def test_model_frame_applies_cos(cfg):
     angles = np.array([0.0, 0.1, 0.45], dtype=np.float32)
-    chunk = pd.DataFrame({col: [default] * 3 for col, (_, default) in TREE_DEFAULTS.items()}).assign(label=0, cand_id=[0, 1, 2])
+    chunk = pd.DataFrame({col: [default] * 3 for col, (_, default) in TREE_DEFAULTS.items()}).assign(label=0, cand_id=[0, 1, 2], event_id=0)
     chunk["fCascPA"] = angles
     out = to_model_frame(chunk, cfg["features"])
     assert out["casccosPA"][0] == 1.0
@@ -281,6 +283,8 @@ def binned():
             "pt_bin": np.repeat([0, 1], n // 2).astype(np.int8),
             "label": (rng.random(n) < 0.3).astype(np.int8),
             "cand_id": np.arange(n, dtype=np.int64),
+            # Collisions of 4 consecutive candidates.
+            "event_id": np.arange(n, dtype=np.int64) // 4 * 4,
         }
     )
 
@@ -289,18 +293,26 @@ def test_split_is_stratified_per_bin(binned):
     out = split_train_test(binned, 0.3, 5, 42)
     for _, group in out.groupby("pt_bin"):
         signal = group["label"] == 1
-        # Signal: exact stratified split; background: hash of cand_id, test_size up to binomial fluctuations.
+        # Signal: exact split; background: hash of event_id, test_size up to fluctuations of ~2500 collisions.
         assert abs(group.loc[signal, "is_test"].mean() - 0.3) < 0.001
-        assert abs(group.loc[~signal, "is_test"].mean() - 0.3) < 0.02
+        assert abs(group.loc[~signal, "is_test"].mean() - 0.3) < 0.04
         sig_frac_train = group.loc[~group["is_test"], "label"].mean()
         sig_frac_test = group.loc[group["is_test"], "label"].mean()
-        assert abs(sig_frac_train - sig_frac_test) < 0.02
+        assert abs(sig_frac_train - sig_frac_test) < 0.03
 
 
-def test_background_test_membership_is_the_hash(binned):
+def test_background_split_is_the_event_hash(binned):
     out = split_train_test(binned, 0.3, 5, 42)
     bkg = out[out["label"] == 0]
-    assert (bkg["is_test"].to_numpy() == is_background_test(bkg["cand_id"], 0.3, 42)).all()
+    assert (bkg["is_test"].to_numpy() == is_background_test(bkg["event_id"], 0.3, 42)).all()
+    assert (bkg["fold"].to_numpy() == background_fold(bkg["event_id"], 0.3, 5, 42)).all()
+
+
+def test_split_keeps_the_background_of_a_collision_together(binned):
+    # Candidates of one collision share V0s and bachelors: never in two folds (test = fold -1).
+    out = split_train_test(binned, 0.3, 5, 42)
+    bkg = out[out["label"] == 0]
+    assert (bkg.groupby("event_id")["fold"].nunique() == 1).all()
 
 
 def test_folds_cover_training_part_only(binned):
@@ -309,13 +321,14 @@ def test_folds_cover_training_part_only(binned):
     assert set(out.loc[~out["is_test"], "fold"]) == {0, 1, 2, 3, 4}
 
 
-def test_folds_are_balanced_and_stratified(binned):
+def test_folds_are_balanced(binned):
     out = split_train_test(binned, 0.3, 5, 42)
     for _, group in out[~out["is_test"]].groupby("pt_bin"):
-        sizes = group["fold"].value_counts()
-        assert sizes.max() - sizes.min() <= 1
-        sig_frac = group.groupby("fold")["label"].mean()
-        assert sig_frac.max() - sig_frac.min() < 0.02
+        signal = group["label"] == 1
+        sig_sizes = group.loc[signal, "fold"].value_counts()
+        assert sig_sizes.max() - sig_sizes.min() <= 1  # exact for the signal
+        bkg_share = group.loc[~signal, "fold"].value_counts(normalize=True)
+        assert bkg_share.max() - bkg_share.min() < 0.05  # collisions: up to fluctuations
 
 
 def test_split_is_reproducible(binned):
@@ -335,16 +348,48 @@ def test_split_does_not_depend_on_row_numbering(binned):
 
 def test_split_rejects_bin_without_both_classes():
     df = pd.DataFrame({"pt_bin": np.zeros(10, dtype=np.int8), "label": np.zeros(10, dtype=np.int8),
-                       "cand_id": np.arange(10, dtype=np.int64)})
+                       "cand_id": np.arange(10, dtype=np.int64), "event_id": np.arange(10, dtype=np.int64)})
     with pytest.raises(DataError, match="pT bin 0"):
         split_train_test(df, 0.3, 5, 42)
 
 
 def test_split_rejects_bin_too_small_for_folds():
     df = pd.DataFrame({"pt_bin": np.zeros(10, dtype=np.int8), "label": np.array([1] * 3 + [0] * 7, dtype=np.int8),
-                       "cand_id": np.arange(10, dtype=np.int64)})
+                       "cand_id": np.arange(10, dtype=np.int64), "event_id": np.arange(10, dtype=np.int64)})
     with pytest.raises(DataError, match="too few candidates"):
         split_train_test(df, 0.3, 5, 42)
+
+
+def test_split_rejects_fold_without_background():
+    # Plenty of signal, but the background comes from one collision: it cannot fill 5 folds.
+    n = 100
+    df = pd.DataFrame({"pt_bin": np.zeros(n, dtype=np.int8), "label": (np.arange(n) % 2).astype(np.int8),
+                       "cand_id": np.arange(n, dtype=np.int64), "event_id": np.zeros(n, dtype=np.int64)})
+    df.loc[df["label"] == 1, "event_id"] = df["cand_id"]
+    with pytest.raises(DataError, match="no background in folds"):
+        split_train_test(df, 0.3, 5, 42)
+
+
+def test_event_ids_follow_runs_of_equal_values_across_chunks():
+    values = np.array([5, 5, 7, 7, 7, 5], dtype=np.float32)
+    ids = np.arange(10, 16, dtype=np.int64)
+    whole, _ = event_ids(values, ids)
+    assert whole.tolist() == [10, 10, 12, 12, 12, 15]
+    # Cut inside the run of 7s: the second chunk continues the event of the first.
+    first, carry = event_ids(values[:3], ids[:3])
+    second, _ = event_ids(values[3:], ids[3:], carry)
+    assert first.tolist() + second.tolist() == whole.tolist()
+
+
+def test_load_species_numbers_collisions_independently_of_chunking(make_ao2d, cfg):
+    # Collisions of 5 consecutive entries (centrality i // 5); every 10th entry is a signal Xi.
+    rows = [{"fCentrality": float(i // 5), "fIsXiMinus": i % 10 == 0} for i in range(2000)]
+    trees = list_trees([make_ao2d([rows[:703], rows[703:]])], "DF_", "O2camlcandidates")
+    cfg["split"]["event_column"] = "fCentrality"
+    for step in ("1 kB", "100 MB"):
+        cfg["input"]["step_size"] = step
+        df = load_species(trees, cfg, "xi")
+        assert (df["event_id"] == df["cand_id"] // 5 * 5).all()
 
 
 GUARDS = {"min_signal_train": 5, "min_signal_test": 2}
@@ -394,6 +439,7 @@ def prepared(cfg):
         pt_bin=np.repeat(np.arange(n_bins, dtype=np.int8), 2),
         # Offset so that cand_id cannot be confused with the row number.
         cand_id=np.arange(rows, dtype=np.int64) + 100,
+        event_id=np.arange(rows, dtype=np.int64) + 100,
         source=np.zeros(rows, dtype=np.int8),
     )
 
@@ -406,9 +452,9 @@ def test_samples_roundtrip(prepared, cfg, tmp_path):
     assert [b["file"].parent.parent.name for b in manifest["bins"]] == ["pt_0.5_1.5", "pt_1.5_3", "pt_3_10"]
     df, meta = read_sample(manifest["bins"][0]["file"], manifest["sample_hash"])
     # Contract with other models: O2 feature order, meta columns, then pt, charge, label, is_test, fold, cand_id,
-    # source; no pt_bin. Meta columns are stored but never listed as features.
+    # event_id, source; no pt_bin. Meta columns are stored but never listed as features.
     meta_columns = list(cfg["meta_columns"])
-    extra = ["pt", "charge", "label", "is_test", "fold", "cand_id", "source"]
+    extra = ["pt", "charge", "label", "is_test", "fold", "cand_id", "event_id", "source"]
     assert list(df.columns) == list(cfg["features"]) + meta_columns + extra
     assert manifest["features"] == list(cfg["features"]) and manifest["meta_columns"] == meta_columns
     assert df["cascradius"].dtype == np.float32 and df["label"].dtype == np.int8 and df["fold"].dtype == np.int8
@@ -501,26 +547,31 @@ def test_uniform_from_id_is_uniform_and_reproducible():
     assert not np.array_equal(u[:100], uniform_from_id(np.arange(100), seed=43))
 
 
-def test_downsample_keeps_signal_and_test_background_and_fraction_of_training_background():
+SPLIT = {"test_size": 0.3, "n_folds": 5, "random_state": 42}
+
+
+def test_downsample_keeps_signal_test_and_validation_and_fraction_of_training_background():
     n = 100_000
     frame = pd.DataFrame({"label": np.tile(np.array([0, 0, 0, 1], dtype=np.int8), n // 4),
-                          "cand_id": np.arange(n, dtype=np.int64)})
-    out = downsample_background(frame, 0.2, test_size=0.3, seed=42)
+                          "cand_id": np.arange(n, dtype=np.int64), "event_id": np.arange(n, dtype=np.int64) // 3})
+    out = downsample_background(frame, 0.2, SPLIT)
     assert (out["label"] == 1).sum() == n // 4
-    bkg_in = frame[frame["label"] == 0]
-    test_in = is_background_test(bkg_in["cand_id"], 0.3, 42)
-    bkg_out = out[out["label"] == 0]
-    test_out = is_background_test(bkg_out["cand_id"], 0.3, 42)
-    assert test_out.sum() == test_in.sum()  # the test background is kept whole
-    assert (~test_out).sum() / (~test_in).sum() == pytest.approx(0.2, abs=0.01)
+    fold_in = pd.Series(background_fold(frame.loc[frame["label"] == 0, "event_id"], 0.3, 5, 42)).value_counts()
+    fold_out = pd.Series(background_fold(out.loc[out["label"] == 0, "event_id"], 0.3, 5, 42)).value_counts()
+    # Test (-1) and validation (0) are kept whole: the validation share stays (1 - test_size) / n_folds.
+    assert (fold_out[-1], fold_out[0]) == (fold_in[-1], fold_in[0])
+    trained = [1, 2, 3, 4]
+    assert fold_out[trained].sum() / fold_in[trained].sum() == pytest.approx(0.2, abs=0.01)
 
 
 def test_downsample_is_nested_and_identity_at_one():
-    frame = pd.DataFrame({"label": np.zeros(10_000, dtype=np.int8), "cand_id": np.arange(10_000, dtype=np.int64)})
-    small = set(downsample_background(frame, 0.1, test_size=0.3, seed=1)["cand_id"])
-    large = set(downsample_background(frame, 0.2, test_size=0.3, seed=1)["cand_id"])
+    frame = pd.DataFrame({"label": np.zeros(10_000, dtype=np.int8), "cand_id": np.arange(10_000, dtype=np.int64),
+                          "event_id": np.arange(10_000, dtype=np.int64)})
+    split = {**SPLIT, "random_state": 1}
+    small = set(downsample_background(frame, 0.1, split)["cand_id"])
+    large = set(downsample_background(frame, 0.2, split)["cand_id"])
     assert small < large
-    assert downsample_background(frame, 1.0, test_size=0.3, seed=1) is frame
+    assert downsample_background(frame, 1.0, split) is frame
 
 
 def test_load_species_downsampling_does_not_depend_on_chunking(make_ao2d, cfg):
@@ -534,19 +585,21 @@ def test_load_species_downsampling_does_not_depend_on_chunking(make_ao2d, cfg):
     assert ids[0] == ids[1]
 
 
-def test_downsampling_spares_the_test_background(make_ao2d, cfg):
+def test_downsampling_spares_test_and_validation_background(make_ao2d, cfg):
     rows = [{"fMassWindows": 1, "fIsXiMinus": i % 10 == 0} for i in range(4000)]
     trees = list_trees([make_ao2d([rows])], "DF_", "O2camlcandidates")
     cfg["species"]["xi"]["bkg_fraction"] = 0.1
     split = cfg["split"]
     df = load_species(trees, cfg, "xi").assign(pt_bin=np.int8(0))
     out = split_train_test(df, split["test_size"], split["n_folds"], split["random_state"])
+    # No split.event_column: every candidate is its own collision (event_id = cand_id).
     all_bkg_ids = np.array([i for i in range(4000) if i % 10 != 0])
-    expected_test = set(all_bkg_ids[is_background_test(all_bkg_ids, split["test_size"], split["random_state"])])
+    all_folds = background_fold(all_bkg_ids, split["test_size"], split["n_folds"], split["random_state"])
     bkg = out[out["label"] == 0]
-    assert set(bkg.loc[bkg["is_test"], "cand_id"]) == expected_test
-    n_train_bkg = (~bkg["is_test"]).sum()
-    assert n_train_bkg / (len(all_bkg_ids) - len(expected_test)) == pytest.approx(0.1, abs=0.03)
+    for k in (-1, 0):  # test and validation kept whole
+        assert set(bkg.loc[bkg["fold"] == k, "cand_id"]) == set(all_bkg_ids[all_folds == k])
+    n_trained = (bkg["fold"] > 0).sum()
+    assert n_trained / (all_folds > 0).sum() == pytest.approx(0.1, abs=0.03)
 
 
 def _sideband_inputs(make_ao2d, sideband_cfg, tmp_path):
@@ -573,7 +626,7 @@ def test_main_prepare_with_data_sidebands(make_ao2d, sideband_cfg, tmp_path, cap
     df, _ = read_sample(manifest["bins"][0]["file"], manifest["sample_hash"])
     assert (df.groupby("source")["label"].agg(["size", "sum"]).to_dict("list")) == {"size": [40, 60], "sum": [40, 0]}
     bkg = df[df["source"] == SOURCE_DATA]
-    assert (bkg["is_test"] == is_background_test(bkg["cand_id"], 0.3, sideband_cfg["split"]["random_state"])).all()
+    assert (bkg["is_test"] == is_background_test(bkg["event_id"], 0.3, sideband_cfg["split"]["random_state"])).all()
 
 
 def test_main_prepare_rejects_same_file_as_mc_and_data(make_ao2d, sideband_cfg, tmp_path, capsys):

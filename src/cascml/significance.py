@@ -22,8 +22,8 @@ import pandas as pd
 import pyarrow.parquet as pq
 from scipy.optimize import curve_fit, minimize
 
-from cascml.apply import APPLIED_META_KEY, applied_path, validation_pick
-from cascml.data import SOURCE_MC
+from cascml.apply import APPLIED_META_KEY, applied_path
+from cascml.data import FOLD_SEED_OFFSET, SOURCE_MC, uniform_from_id
 from cascml.plots import plot_mass_at_thresholds, plot_significance
 from cascml.validate import ValidationError, load_validation_frame
 
@@ -243,27 +243,27 @@ def load_applied(species_dir, model_name, name, mass_col, seed):
     Return {"validation": (frame, scale), "test": (frame, scale)}, meta.
     - The file was also the source of the training background: validation = in_validation (see
       apply.mark_training_candidates), test = test_part; the rest was trained on and is never used.
-    - Otherwise every candidate is unseen: split in two halves by a hash of cand_id (`seed`: split.random_state).
+    - Otherwise every candidate is unseen: split in two halves by a hash of event_id, so that the candidates
+      of one collision stay together (`seed`: split.random_state).
     """
     path = applied_path(species_dir, model_name, name)
     if not path.is_file():
         raise ValidationError(f"{path} does not exist; run cascml apply --name {name} first")
-    meta = json.loads(pq.read_schema(path).metadata[APPLIED_META_KEY])
+    schema = pq.read_schema(path)
+    meta = json.loads(schema.metadata[APPLIED_META_KEY])
+    if "event_id" not in schema.names:
+        raise ValidationError(f"{path} was made by an older cascml (no event_id); run cascml apply again")
     if meta.get("training_overlap"):
-        if "in_validation" not in pq.read_schema(path).names:
+        if "in_validation" not in schema.names:
             raise ValidationError(f"{path} has no validation part (made by an older cascml); run cascml apply again")
-        if not meta.get("validation_fraction"):
-            raise ValidationError(
-                f"{path} has no validation part: the training background was downsampled (bkg_fraction < 1)"
-            )
         data = pd.read_parquet(path, columns=["pt_bin", "score", mass_col, "test_part", "in_validation"])
         parts = {
             "validation": (data[data["in_validation"]], 1 / meta["validation_fraction"]),
             "test": (data[data["test_part"]], 1 / meta["test_size"]),
         }
     else:
-        data = pd.read_parquet(path, columns=["pt_bin", "score", mass_col, "cand_id"])
-        val = validation_pick(data["cand_id"].to_numpy(), INDEPENDENT_VALIDATION_FRACTION, seed)
+        data = pd.read_parquet(path, columns=["pt_bin", "score", mass_col, "event_id"])
+        val = uniform_from_id(data["event_id"].to_numpy(), seed + FOLD_SEED_OFFSET) < INDEPENDENT_VALIDATION_FRACTION
         parts = {
             "validation": (data[val], 1 / INDEPENDENT_VALIDATION_FRACTION),
             "test": (data[~val], 1 / (1 - INDEPENDENT_VALIDATION_FRACTION)),

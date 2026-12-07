@@ -13,24 +13,21 @@ from cascml.data import (
     SOURCE_DATA,
     DataError,
     assign_pt_bins,
+    background_fold,
     candidate_columns,
     check_columns,
     in_mass_window,
-    is_background_test,
     iterate_candidates,
     passes_veto,
     read_manifest,
     read_sample,
     to_model_frame,
-    uniform_from_id,
 )
 from cascml.export import ExportError, open_session, predict_signal, sha256
 from cascml.train import feature_matrix
 
 # Key under which the metadata of an applied file is stored; distinct from samples and score files.
 APPLIED_META_KEY = b"cascml_applied"
-# Hash seed offset of the validation pick (0: background downsampling, 1: test part).
-VALIDATION_SEED_OFFSET = 2
 # Label of candidates whose class is unknown (real data).
 UNKNOWN_LABEL = -1
 
@@ -65,13 +62,15 @@ def load_onnx_models(model_dir, onnx_dir_name, manifest):
 def read_candidates(trees, cfg, species, step_size):
     """All candidates of `species`' mass window with features, meta columns, pt, charge; label = -1.
 
-    cand_id = DATA_ID_OFFSET + entry number, the same rule as for the real-data background in prepare.
+    cand_id = DATA_ID_OFFSET + entry number and event_id, the same rules as for the real-data background
+    in prepare.
     """
     sp = cfg["species"][species]
     columns = candidate_columns(cfg)
     check_columns(trees[0], columns)
     frames = []
-    for chunk in iterate_candidates(trees, columns, step_size, id_offset=DATA_ID_OFFSET):
+    event_column = cfg["split"].get("event_column")
+    for chunk in iterate_candidates(trees, columns, step_size, DATA_ID_OFFSET, event_column):
         chunk = chunk[in_mass_window(chunk, sp)].assign(label=np.int8(UNKNOWN_LABEL))
         frames.append(to_model_frame(chunk, cfg["features"], cfg["meta_columns"]))
     if not frames:
@@ -108,43 +107,30 @@ def training_overlap(manifest, input_files):
     return False
 
 
-def validation_pick(cand_id, fraction, seed):
-    """Deterministic random choice of `fraction` of the candidates, from cand_id alone (independent hash)."""
-    return uniform_from_id(cand_id, seed + VALIDATION_SEED_OFFSET) < fraction
-
-
 def mark_training_candidates(df, manifest, test_size, n_folds, seed):
     """Add `in_training`, `test_part` and `in_validation` to real-data candidates also used for the samples.
 
     - in_training: the candidate is in the training part of the sample (folds >= 0, fold 0 included);
-    - test_part: cand_id hash puts it in the test part; computed for every candidate, in and out of the
-      sidebands. A random test_size share of the data at every mass: final numbers (scale 1 / test_size);
-    - in_validation: a random (1 - test_size) / n_folds share of the data at every mass, never trained on:
-      the sideband candidates of fold 0 (seen only by early stopping) and, among the candidates not in the
-      samples (peak region, between peak and sidebands), the same share picked by a hash of cand_id.
-      Used to choose thresholds, so that the test part is left for the final numbers.
-
-    Background downsampling (bkg_fraction < 1) leaves sideband candidates out of the samples, which would
-    then be picked twice as often as fold 0 suggests; in_validation is all False there.
+    - test_part / in_validation: background_fold of the candidate's event is -1 / 0, the rule prepare used
+      for the sideband candidates. Computed for every candidate, in and out of the sidebands, so each is
+      a random share of the collisions at every mass: test_size for the final numbers, and
+      (1 - test_size) / n_folds, never trained on, to choose the thresholds.
+    Raise DataError if the samples were not split with this rule (other event numbers or folds).
     """
-    data_rows, fold0 = [], []
+    parts = []
     for entry in manifest["bins"]:
         sample, _ = read_sample(entry["file"], manifest["sample_hash"])
-        data = sample[(sample["source"] == SOURCE_DATA) & (sample["fold"] >= 0)]
-        data_rows.append(data["cand_id"])
-        fold0.append(data.loc[data["fold"] == 0, "cand_id"])
-    ids = df["cand_id"].to_numpy()
-    in_training = df["cand_id"].isin(pd.concat(data_rows)).to_numpy()
-    test_part = is_background_test(ids, test_size, seed)
-    if (in_training & test_part).any():
-        raise DataError("a candidate is both in training and in the test part; samples and apply disagree")
-    if manifest.get("bkg_fraction", 1.0) < 1:
-        in_validation = np.zeros(len(df), dtype=bool)
-    else:
-        in_fold0 = df["cand_id"].isin(pd.concat(fold0)).to_numpy()
-        unseen = ~in_training & ~test_part
-        in_validation = in_fold0 | (unseen & validation_pick(ids, 1 / n_folds, seed))
-    return df.assign(in_training=in_training, test_part=test_part, in_validation=in_validation)
+        parts.append(sample.loc[sample["source"] == SOURCE_DATA, ["cand_id", "event_id", "fold"]])
+    sample = pd.concat(parts, ignore_index=True)
+    if (sample["fold"].to_numpy() != background_fold(sample["event_id"], test_size, n_folds, seed)).any():
+        raise DataError("the folds of the samples do not follow the event hash; samples and apply disagree")
+    matched = df[["cand_id", "event_id"]].merge(sample, on="cand_id", how="inner", suffixes=("", "_sample"))
+    if len(matched) != len(sample) or (matched["event_id"] != matched["event_id_sample"]).any():
+        raise DataError("apply numbers the collisions differently from prepare (event_id); samples and apply disagree")
+
+    fold = background_fold(df["event_id"], test_size, n_folds, seed)
+    in_training = df["cand_id"].isin(sample.loc[sample["fold"] >= 0, "cand_id"]).to_numpy()
+    return df.assign(in_training=in_training, test_part=fold == -1, in_validation=fold == 0)
 
 
 def apply_model(trees, cfg, species, species_dir, model_name, name, input_files):
@@ -178,9 +164,9 @@ def apply_model(trees, cfg, species, species_dir, model_name, name, input_files)
         "test_size": cfg["split"]["test_size"],
         "n_folds": cfg["split"]["n_folds"],
         "random_state": cfg["split"]["random_state"],
-        # Share of the whole file marked in_validation (None: no validation part, see mark_training_candidates).
-        "validation_fraction": (1 - cfg["split"]["test_size"]) / cfg["split"]["n_folds"]
-        if overlap and manifest.get("bkg_fraction", 1.0) >= 1 else None,
+        # Expected share of the whole file marked in_validation (None: not the training data).
+        "validation_fraction": (1 - cfg["split"]["test_size"]) / cfg["split"]["n_folds"] if overlap else None,
+        "event_column": manifest.get("event_column"),
         "competing_mass_veto": veto,
     }
     table = pa.Table.from_pandas(df, preserve_index=False)

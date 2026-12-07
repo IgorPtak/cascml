@@ -176,6 +176,9 @@ def validate_analysis(cfg):
     _require_positive_int(n_folds, "split.n_folds")
     if n_folds < 2:
         raise ConfigError("split.n_folds must be at least 2 (one fold is used for validation)")
+    event_column = cfg["split"].get("event_column")
+    if event_column is not None and (not isinstance(event_column, str) or not event_column.strip()):
+        raise ConfigError("split.event_column must be the tree column whose runs mark a collision, e.g. fCentrality")
     _require_positive_int(cfg["guards"].get("min_signal_train"), "guards.min_signal_train")
     _require_positive_int(cfg["guards"].get("min_signal_test"), "guards.min_signal_test")
 
@@ -273,6 +276,9 @@ def model_params_for(params, species):
     if spw is not None and spw != "auto":
         if isinstance(spw, bool) or not isinstance(spw, (int, float)) or spw <= 0:
             raise ConfigError(f"model params for {species}: scale_pos_weight must be 'auto' or a positive number")
+    limit = merged.get("max_bkg_per_signal")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit <= 0):
+        raise ConfigError(f"model params for {species}: max_bkg_per_signal must be a positive number")
     return merged
 
 
@@ -379,6 +385,7 @@ def run_train(args):
             ]
             if s["best_score"] is not None:
                 parts.append(f"val_auc={s['best_score']:.4f}")
+            parts.append(f"n_sig={s['n_train_signal']}, n_bkg={s['n_train_bkg']}")
             parts.append(f"scale_pos_weight={spw_text}")
             if s["flip_asymmetry_val"] is not None:
                 parts.append(f"sign-flip |dscore| mean={s['flip_asymmetry_val']['mean']:.4f}")
