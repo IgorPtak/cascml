@@ -72,6 +72,8 @@ def test_delong_does_not_need_bootstrap_section(cfg):
         pytest.param(lambda c: c["split"].pop("n_folds"), r"split\.n_folds", id="n-folds-missing"),
         pytest.param(lambda c: c["split"].update(n_folds=1), "at least 2", id="n-folds-one"),
         pytest.param(lambda c: c["split"].update(event_column=""), r"split\.event_column", id="event-column-empty"),
+        pytest.param(lambda c: c["split"].update(event_colum="fCentrality"), "split: unknown keys", id="split-typo"),
+        pytest.param(lambda c: c["species"]["xi"].update(bkg_fracton=0.2), "unknown keys", id="species-typo"),
         pytest.param(lambda c: c["split"].update(event_column=7), r"split\.event_column", id="event-column-number"),
         pytest.param(lambda c: c["guards"].update(min_signal_test=0), "min_signal_test", id="guard-zero"),
         pytest.param(lambda c: c["guards"].update(min_signal_train=True), "min_signal_train", id="guard-bool"),
