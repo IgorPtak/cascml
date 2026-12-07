@@ -1,0 +1,17 @@
+# XGBoost hyperparameters for configs/xi_pbpb_databkg.yml (selected there by the model_params key).
+# Chosen on the validation part (2026-12-07, samples split by collision): depth 3 / 4 / 6, with and without the
+# training background limited to 4x the signal (max_bkg_per_signal), give the same validation significance
+# within 1-4% in every pT bin. Depth 4 with the full background: KS train/test of the signal score
+# D = 0.015-0.029, against 0.028-0.074 for depth 6.
+default:
+  n_estimators: 2000
+  max_depth: 4
+  learning_rate: 0.1
+  subsample: 0.8
+  colsample_bytree: 0.8
+  min_child_weight: 1
+  tree_method: hist
+  eval_metric: auc
+  early_stopping_rounds: 30
+  n_jobs: -1
+  scale_pos_weight: auto  # per pT bin: n_bkg / n_sig of the training folds
