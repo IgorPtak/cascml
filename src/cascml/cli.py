@@ -67,6 +67,7 @@ DEFAULT_MODEL_PARAMS = "model_params.yml"
 # ignored without a word and silently change the samples.
 SPECIES_KEYS = {
     "mass_window_bit", "signal_flags", "split_by_charge", "pt_bins", "bkg_fraction", "sidebands", "competing_mass_veto",
+    "preselection",
 }
 SPLIT_KEYS = {"test_size", "n_folds", "random_state", "event_column"}
 
@@ -169,6 +170,7 @@ def validate_analysis(cfg):
         if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0 < fraction <= 1:
             raise ConfigError(f"species '{sp_name}': bkg_fraction must be a number in (0, 1], got {fraction!r}")
         _validate_veto(cfg, sp_name, sp)
+        _validate_preselection(sp_name, sp)
 
     classes = cfg["classes"]
     if not isinstance(classes, list) or [c.get("name") for c in classes if isinstance(c, dict)] != ["bkg", "signal"]:
@@ -230,6 +232,26 @@ def _validate_sign_symmetry(cfg):
 def sign_symmetric_features(cfg):
     """Features flipped together in training (empty without sign_symmetry)."""
     return list((cfg.get("sign_symmetry") or {}).get("features", []))
+
+
+def _validate_preselection(sp_name, sp):
+    """Optional preselection: a list of cuts {column: <tree column>, min / max / abs_max: number}."""
+    cuts = sp.get("preselection", [])
+    where = f"species '{sp_name}': preselection"
+    if not isinstance(cuts, list):
+        raise ConfigError(f"{where} must be a list of cuts")
+    for cut in cuts:
+        if not isinstance(cut, dict) or not isinstance(cut.get("column"), str) or not cut["column"]:
+            raise ConfigError(f"{where}: every cut needs a tree column name ('column'), got {cut!r}")
+        bounds = set(cut) - {"column"}
+        if not bounds or not bounds <= {"min", "max", "abs_max"}:
+            raise ConfigError(f"{where}: cut on {cut['column']} needs bounds from min, max, abs_max, got {sorted(bounds)}")
+        if any(isinstance(cut[k], bool) or not isinstance(cut[k], (int, float)) for k in bounds):
+            raise ConfigError(f"{where}: bounds of the cut on {cut['column']} must be numbers")
+        if "abs_max" in cut and cut["abs_max"] < 0:
+            raise ConfigError(f"{where}: abs_max of the cut on {cut['column']} must be >= 0")
+        if "min" in cut and "max" in cut and cut["min"] > cut["max"]:
+            raise ConfigError(f"{where}: cut on {cut['column']} has min > max")
 
 
 def _validate_veto(cfg, sp_name, sp):

@@ -1,4 +1,4 @@
-case: omega_pbpb_databkg_evsplit
+case: omega_pbpb_databkg_presel
 
 # Omega PbPb with the background from real-data sidebands (as xi_pbpb_databkg):
 # signal from MC (omega_pbpb inputs), background = real-data candidates with 20 < |m(Lambda K) - m_Omega| < 38 MeV.
@@ -18,7 +18,7 @@ input:
   step_size: 100 MB
 
 # XGBoost hyperparameters for this case (relative to this file); not part of sample_hash.
-model_params: model_params_omega_pbpb.yml
+model_params: model_params_omega_pbpb_databkg.yml
 
 features:
   cascradius:          {column: fCascRadius}
@@ -53,6 +53,17 @@ species:
     mass_window_bit: 1
     signal_flags: {minus: fIsOmegaMinus, plus: fIsOmegaPlus}
     split_by_charge: false
+    # Preselection (cuts on tree columns), applied to the MC and the real data in prepare and apply and written
+    # to thresholds.json: the analysis must repeat it before the score threshold. The real data have TPC rows
+    # >= 50 for all three daughters and |n sigma TPC| <= 5 for the V0 daughters from the derived-data production;
+    # the MC has no such cut (0.4-3% of the daughters are ITS-only). With TPC rows >= 50 no MC signal is outside
+    # the V0 PID bands either (the proton/pion assignment flips with the charge, so they are not repeated here).
+    # The bachelor PID band keeps all MC signal and removes 47% of the data background (2026-12-07).
+    preselection:
+    - {column: fPosTPCRows, min: 50}
+    - {column: fNegTPCRows, min: 50}
+    - {column: fBachTPCRows, min: 50}
+    - {column: fBachTPCSigmaKa, abs_max: 5}
     # Starts at 0.8: below it the MC has 17 Omega against 29k background candidates. 0.8-1.0 alone has
     # only 30 Omega in the test set, too few for a bin of its own (2026-12-07).
     pt_bins: [0.8, 1.5, 3.0, 10.0]

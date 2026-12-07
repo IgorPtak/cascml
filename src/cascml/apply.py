@@ -13,11 +13,13 @@ from cascml.data import (
     SOURCE_DATA,
     DataError,
     assign_pt_bins,
-    background_fold,
+    event_fold,
     candidate_columns,
     check_columns,
+    file_fingerprint,
     in_mass_window,
     iterate_candidates,
+    passes_preselection,
     passes_veto,
     read_manifest,
     read_sample,
@@ -59,19 +61,21 @@ def load_onnx_models(model_dir, onnx_dir_name, manifest):
     return sessions, export_meta
 
 
-def read_candidates(trees, cfg, species, step_size):
-    """All candidates of `species`' mass window with features, meta columns, pt, charge; label = -1.
+def read_candidates(trees, cfg, species, step_size, preselection=None):
+    """All candidates of `species`' mass window passing `preselection`, with features, meta columns, pt,
+    charge; label = -1.
 
     cand_id = DATA_ID_OFFSET + entry number and event_id, the same rules as for the real-data background
     in prepare.
     """
     sp = cfg["species"][species]
-    columns = candidate_columns(cfg)
+    columns = candidate_columns(cfg, preselection)
     check_columns(trees[0], columns)
     frames = []
     event_column = cfg["split"].get("event_column")
     for chunk in iterate_candidates(trees, columns, step_size, DATA_ID_OFFSET, event_column):
-        chunk = chunk[in_mass_window(chunk, sp)].assign(label=np.int8(UNKNOWN_LABEL))
+        chunk = chunk[in_mass_window(chunk, sp) & passes_preselection(chunk, preselection)]
+        chunk = chunk.assign(label=np.int8(UNKNOWN_LABEL))
         frames.append(to_model_frame(chunk, cfg["features"], cfg["meta_columns"]))
     if not frames:
         raise DataError("no candidates read")
@@ -96,10 +100,10 @@ def training_overlap(manifest, input_files):
     so the candidates used in training could not be found; raise DataError.
     """
     used = manifest.get("data_input_files", [])
-    given = [str(f) for f in input_files]
+    given = [file_fingerprint(f) for f in input_files]
     if given == used:
         return True
-    if set(given) & set(used):
+    if {(f["name"], f["size"]) for f in given} & {(f["name"], f["size"]) for f in used}:
         raise DataError(
             "the input shares files with the real data used in training, but not exactly the same list "
             f"({used}); apply to exactly those files, or to files not used in training"
@@ -110,8 +114,9 @@ def training_overlap(manifest, input_files):
 def mark_training_candidates(df, manifest, test_size, n_folds, seed):
     """Add `in_training`, `test_part` and `in_validation` to real-data candidates also used for the samples.
 
-    - in_training: the candidate is in the training part of the sample (folds >= 0, fold 0 included);
-    - test_part / in_validation: background_fold of the candidate's event is -1 / 0, the rule prepare used
+    - in_training: the model was trained on the candidate (folds >= 1 of the sample); fold 0, seen only by
+      early stopping, is not in_training but in_validation;
+    - test_part / in_validation: event_fold of the candidate's event is -1 / 0, the rule prepare used
       for the sideband candidates. Computed for every candidate, in and out of the sidebands, so each is
       a random share of the collisions at every mass: test_size for the final numbers, and
       (1 - test_size) / n_folds, never trained on, to choose the thresholds.
@@ -122,14 +127,14 @@ def mark_training_candidates(df, manifest, test_size, n_folds, seed):
         sample, _ = read_sample(entry["file"], manifest["sample_hash"])
         parts.append(sample.loc[sample["source"] == SOURCE_DATA, ["cand_id", "event_id", "fold"]])
     sample = pd.concat(parts, ignore_index=True)
-    if (sample["fold"].to_numpy() != background_fold(sample["event_id"], test_size, n_folds, seed)).any():
+    if (sample["fold"].to_numpy() != event_fold(sample["event_id"], test_size, n_folds, seed)).any():
         raise DataError("the folds of the samples do not follow the event hash; samples and apply disagree")
     matched = df[["cand_id", "event_id"]].merge(sample, on="cand_id", how="inner", suffixes=("", "_sample"))
     if len(matched) != len(sample) or (matched["event_id"] != matched["event_id_sample"]).any():
         raise DataError("apply numbers the collisions differently from prepare (event_id); samples and apply disagree")
 
-    fold = background_fold(df["event_id"], test_size, n_folds, seed)
-    in_training = df["cand_id"].isin(sample.loc[sample["fold"] >= 0, "cand_id"]).to_numpy()
+    fold = event_fold(df["event_id"], test_size, n_folds, seed)
+    in_training = df["cand_id"].isin(sample.loc[sample["fold"] > 0, "cand_id"]).to_numpy()
     return df.assign(in_training=in_training, test_part=fold == -1, in_validation=fold == 0)
 
 
@@ -140,8 +145,10 @@ def apply_model(trees, cfg, species, species_dir, model_name, name, input_files)
     model_dir = species_dir / "models" / model_name
     sessions, export_meta = load_onnx_models(model_dir, cfg["export"]["onnx_dir_name"], manifest)
     features = manifest["features"]
-    df = read_candidates(trees, cfg, species, cfg["input"]["step_size"])
-    # Same preselection as the training samples: the model never saw the vetoed candidates.
+    # Same preselection as the training samples (from the manifest, not the current config): the model never
+    # saw the other candidates.
+    preselection = manifest.get("preselection")
+    df = read_candidates(trees, cfg, species, cfg["input"]["step_size"], preselection)
     veto = manifest.get("competing_mass_veto")
     df = df[passes_veto(df, veto)].reset_index(drop=True)
     df = assign_pt_bins(df, manifest["pt_bins"])  # candidates outside the bins are not scored by O2 either
@@ -159,7 +166,7 @@ def apply_model(trees, cfg, species, species_dir, model_name, name, input_files)
         "features": features,
         "pt_bins": manifest["pt_bins"],
         "onnx_sha256": [b["sha256"] for b in export_meta["bins"]],
-        "input_files": [str(f) for f in input_files],
+        "input_files": [file_fingerprint(f) for f in input_files],
         "training_overlap": overlap,
         "test_size": cfg["split"]["test_size"],
         "n_folds": cfg["split"]["n_folds"],
@@ -167,6 +174,7 @@ def apply_model(trees, cfg, species, species_dir, model_name, name, input_files)
         # Expected share of the whole file marked in_validation (None: not the training data).
         "validation_fraction": (1 - cfg["split"]["test_size"]) / cfg["split"]["n_folds"] if overlap else None,
         "event_column": manifest.get("event_column"),
+        "preselection": preselection,
         "competing_mass_veto": veto,
     }
     table = pa.Table.from_pandas(df, preserve_index=False)

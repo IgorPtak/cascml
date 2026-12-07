@@ -1,4 +1,4 @@
-case: xi_pbpb_databkg_evsplit
+case: xi_pbpb_databkg_presel
 
 # Xi PbPb with the background from real-data sidebands (as MachineLearningHEP and cascadeflow do):
 # signal from MC 25f3, background = real-data candidates with 20 < |m(Lambda pi) - m_Xi| < 38 MeV.
@@ -54,6 +54,17 @@ species:
     mass_window_bit: 0
     signal_flags: {minus: fIsXiMinus, plus: fIsXiPlus}
     split_by_charge: false
+    # Preselection (cuts on tree columns), applied to the MC and the real data in prepare and apply and written
+    # to thresholds.json: the analysis must repeat it before the score threshold. The real data have TPC rows
+    # >= 50 for all three daughters and |n sigma TPC| <= 5 for the V0 daughters from the derived-data production;
+    # the MC has no such cut (0.4-3% of the daughters are ITS-only). With TPC rows >= 50 no MC signal is outside
+    # the V0 PID bands either (the proton/pion assignment flips with the charge, so they are not repeated here).
+    # The bachelor PID band keeps all MC signal and removes 3.4% of the data background (2026-12-07).
+    preselection:
+    - {column: fPosTPCRows, min: 50}
+    - {column: fNegTPCRows, min: 50}
+    - {column: fBachTPCRows, min: 50}
+    - {column: fBachTPCSigmaPi, abs_max: 5}
     # 0.5-1.5 split at 1.0 (the ML efficiency rose from 69% to 87% inside it), 3-10 at 5.0 (MC harder
     # than data there). 5-10 is the thinnest bin: ~1500 Xi, ~1000 background candidates (2026-12-07).
     pt_bins: [0.5, 1.0, 1.5, 3.0, 5.0, 10.0]

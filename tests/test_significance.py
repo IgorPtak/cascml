@@ -291,6 +291,9 @@ def test_thresholds_are_the_significance_optimum(significance_done):
     assert out == significance_done / "models" / "m" / "onnx" / THRESHOLDS_FILE
     sig = json.loads((out.parent.parent / "applied" / "data_significance.json").read_text())
     assert doc["thresholds"] == [r["threshold"] for r in sig["best"]]
+    # The cuts the analysis must repeat before the threshold, from the manifest of the samples.
+    assert doc["tree_creator_cuts"]["cascadesetting_cospa"] == 0.9  # as in configs/cascade_analysis.yml
+    assert doc["preselection"] is None and doc["competing_mass_veto"] is None
     # Efficiency and significance for the analysis come from the test part, not from the choice.
     assert [b["mc_signal_efficiency"] for b in doc["bins"]] == [t["eff_signal"] for t in sig["test"]]
     assert [b["significance_expected"] for b in doc["bins"]] == [t["significance_expected"] for t in sig["test"]]

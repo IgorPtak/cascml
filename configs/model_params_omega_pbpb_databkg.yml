@@ -1,0 +1,18 @@
+# XGBoost hyperparameters for configs/omega_pbpb_databkg.yml (selected there by the model_params key).
+# Chosen on the validation part (2026-12-07, preselection with the bachelor kaon PID band, samples split by
+# collision): depth 3 / 4, min_child_weight 10 / 100 / 500, reg_lambda 1 / 10 give the same validation
+# significance within ~1.5% in every pT bin. Depth 3 with min_child_weight 100 overfits least: KS train/test of
+# the signal score D = 0.056 / 0.043 / 0.052 against 0.071 / 0.068 / 0.067 for depth 4, min_child_weight 10.
+# min_child_weight is a sum of hessians (p(1-p) x weight), with scale_pos_weight ~100-600 here a few Omega.
+default:
+  n_estimators: 2000
+  max_depth: 3
+  learning_rate: 0.1
+  subsample: 0.8
+  colsample_bytree: 0.8
+  min_child_weight: 100
+  tree_method: hist
+  eval_metric: auc
+  early_stopping_rounds: 30
+  n_jobs: -1
+  scale_pos_weight: auto  # per pT bin: n_bkg / n_sig of the training folds
