@@ -162,6 +162,34 @@ def test_invalid_sideband_config_raises(sideband_cfg, mutate, message):
         validate_analysis(sideband_cfg)
 
 
+OMEGA_VETO = {"mass_column": "mass_omega", "pdg_mass": 1.67245, "half_width": 0.008}
+
+
+def test_competing_mass_veto_config_passes(sideband_cfg):
+    xi(sideband_cfg)["competing_mass_veto"] = dict(OMEGA_VETO)
+    validate_analysis(sideband_cfg)
+
+
+@pytest.mark.parametrize(
+    "mutate, message",
+    [
+        pytest.param(lambda v: v.pop("half_width"), "must map exactly", id="key-missing"),
+        pytest.param(lambda v: v.update(extra=1), "must map exactly", id="key-extra"),
+        pytest.param(lambda v: v.update(mass_column="mass_lambda"), "not a meta column", id="column"),
+        pytest.param(lambda v: v.update(mass_column="mass_xi"), "own mass", id="own-mass"),
+        pytest.param(lambda v: v.update(pdg_mass="1.67"), "must be numbers", id="string"),
+        pytest.param(lambda v: v.update(half_width=True), "must be numbers", id="bool"),
+        pytest.param(lambda v: v.update(half_width=0), "must be positive", id="zero"),
+    ],
+)
+def test_invalid_competing_mass_veto_raises(sideband_cfg, mutate, message):
+    veto = dict(OMEGA_VETO)
+    mutate(veto)
+    xi(sideband_cfg)["competing_mass_veto"] = veto
+    with pytest.raises(ConfigError, match=message):
+        validate_analysis(sideband_cfg)
+
+
 def test_model_params_key_is_optional_and_checked(cfg):
     validate_analysis(cfg)  # absent: fine
     cfg["model_params"] = "params_case.yml"

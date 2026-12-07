@@ -18,6 +18,7 @@ from cascml.data import (
     in_mass_window,
     is_background_test,
     iterate_candidates,
+    passes_veto,
     read_manifest,
     read_sample,
     to_model_frame,
@@ -130,6 +131,9 @@ def apply_model(trees, cfg, species, species_dir, model_name, name, input_files)
     sessions, export_meta = load_onnx_models(model_dir, cfg["export"]["onnx_dir_name"], manifest)
     features = manifest["features"]
     df = read_candidates(trees, cfg, species, cfg["input"]["step_size"])
+    # Same preselection as the training samples: the model never saw the vetoed candidates.
+    veto = manifest.get("competing_mass_veto")
+    df = df[passes_veto(df, veto)].reset_index(drop=True)
     df = assign_pt_bins(df, manifest["pt_bins"])  # candidates outside the bins are not scored by O2 either
     df = score_candidates(df, sessions, features).drop(columns=["label"])
     overlap = training_overlap(manifest, input_files)
@@ -147,6 +151,7 @@ def apply_model(trees, cfg, species, species_dir, model_name, name, input_files)
         "input_files": [str(f) for f in input_files],
         "training_overlap": overlap,
         "test_size": cfg["split"]["test_size"],
+        "competing_mass_veto": veto,
     }
     table = pa.Table.from_pandas(df, preserve_index=False)
     table = table.replace_schema_metadata({**(table.schema.metadata or {}), APPLIED_META_KEY: json.dumps(meta)})
