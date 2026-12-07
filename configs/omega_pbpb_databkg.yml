@@ -1,4 +1,4 @@
-case: omega_pbpb_databkg_xiveto
+case: omega_pbpb_databkg_evsplit
 
 # Omega PbPb with the background from real-data sidebands (as xi_pbpb_databkg):
 # signal from MC (omega_pbpb inputs), background = real-data candidates with 20 < |m(Lambda K) - m_Omega| < 38 MeV.
@@ -53,8 +53,9 @@ species:
     mass_window_bit: 1
     signal_flags: {minus: fIsOmegaMinus, plus: fIsOmegaPlus}
     split_by_charge: false
-    # Same bins as xi_pbpb_databkg.
-    pt_bins: [0.5, 1.5, 3.0, 10.0]
+    # Starts at 0.8: below it the MC has 17 Omega against 29k background candidates. 0.8-1.0 alone has
+    # only 30 Omega in the test set, too few for a bin of its own (2026-12-07).
+    pt_bins: [0.8, 1.5, 3.0, 10.0]
     # 99% of the MC signal is within +-13 MeV; the data background is flat up to about +-44 MeV
     # (derived-data production cut), so the same sidebands as for the Xi.
     sidebands: {mass_column: mass_omega, pdg_mass: 1.67245, dm_min: 0.020, dm_max: 0.038}
@@ -99,6 +100,11 @@ split:
   test_size: 0.3
   n_folds: 5
   random_state: 42
+  # Background split by collision: the tree creator writes a collision's candidates in a row, all with its
+  # centrality, so a run of equal fCentrality is one collision (sometimes two neighbours: harmless).
+  # Candidates of one collision share V0s and bachelors; split one by one, 14-16% of the test background
+  # shared a V0 with the training (audit K3).
+  event_column: fCentrality
 
 guards:
   min_signal_train: 200

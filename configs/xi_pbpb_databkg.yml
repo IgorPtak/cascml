@@ -1,4 +1,4 @@
-case: xi_pbpb_databkg
+case: xi_pbpb_databkg_evsplit
 
 # Xi PbPb with the background from real-data sidebands (as MachineLearningHEP and cascadeflow do):
 # signal from MC 25f3, background = real-data candidates with 20 < |m(Lambda pi) - m_Xi| < 38 MeV.
@@ -19,7 +19,7 @@ input:
   step_size: 100 MB
 
 # XGBoost hyperparameters for this case (relative to this file); not part of sample_hash.
-model_params: model_params_xi_pbpb.yml
+model_params: model_params_xi_pbpb_databkg.yml
 
 features:
   cascradius:          {column: fCascRadius}
@@ -54,8 +54,9 @@ species:
     mass_window_bit: 0
     signal_flags: {minus: fIsXiMinus, plus: fIsXiPlus}
     split_by_charge: false
-    # Same bins as omega_pbpb.
-    pt_bins: [0.5, 1.5, 3.0, 10.0]
+    # 0.5-1.5 split at 1.0 (the ML efficiency rose from 69% to 87% inside it), 3-10 at 5.0 (MC harder
+    # than data there). 5-10 is the thinnest bin: ~1500 Xi, ~1000 background candidates (2026-12-07).
+    pt_bins: [0.5, 1.0, 1.5, 3.0, 5.0, 10.0]
     # Sidebands inside the flat part of the data background: the derived-data production cuts the data
     # at about +-40 MeV around the Xi mass, the MC has no such cut. 99% of the MC signal is within +-14.5 MeV.
     sidebands: {mass_column: mass_xi, pdg_mass: 1.32171, dm_min: 0.020, dm_max: 0.038}
@@ -90,6 +91,11 @@ split:
   test_size: 0.3
   n_folds: 5
   random_state: 42
+  # Background split by collision: the tree creator writes a collision's candidates in a row, all with its
+  # centrality, so a run of equal fCentrality is one collision (sometimes two neighbours: harmless).
+  # Candidates of one collision share V0s and bachelors; split one by one, 14-16% of the test background
+  # shared a V0 with the training (audit K3).
+  event_column: fCentrality
 
 guards:
   min_signal_train: 200
