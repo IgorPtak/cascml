@@ -61,6 +61,13 @@ def thresholds_for_model(species_dir, model_name, name, onnx_dir_name):
     if sorted(best) != list(range(len(edges) - 1)):
         raise ValidationError(f"the significance has no optimum in pT bins {sorted(set(range(len(edges) - 1)) - set(best))}")
 
+    no_signal = {b: round(r["signal_ref"]) for b, r in best.items() if not r["signal_ref"] > 0}
+    if no_signal:
+        raise ValidationError(
+            f"pT bins {sorted(no_signal)}: the signal measured at the reference cut is not positive "
+            f"(N_ref {list(no_signal.values())}), so the expected significance and its optimum are meaningless there"
+        )
+
     bins = []
     for b, record in enumerate(export_meta["bins"]):
         r = best[b]

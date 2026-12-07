@@ -262,3 +262,12 @@ def test_main_thresholds(significance_done, sideband_cfg, tmp_path, capsys):
     assert main(argv) == 0
     out = capsys.readouterr().out
     assert "thresholds.json" in out and "score >= " in out and "xi_pt_3_10.onnx" in out
+
+
+def test_thresholds_refuse_a_bin_without_reference_signal(significance_done):
+    path = significance_done / "models" / "m" / "applied" / "data_significance.json"
+    sig = json.loads(path.read_text())
+    sig["best"][0]["signal_ref"] = -529.0
+    path.write_text(json.dumps(sig))
+    with pytest.raises(ValidationError, match=r"pT bins \[0\]: the signal measured at the reference cut is not positive"):
+        thresholds_for_model(significance_done, "m", "data", "onnx")
