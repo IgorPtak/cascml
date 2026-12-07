@@ -133,9 +133,12 @@ def scored_sample(sideband_cfg, make_sample, tmp_path):
     return sdir
 
 
+VALIDATION_FRACTION = 0.7 / 5  # (1 - test_size) / n_folds of the test config
+
+
 def write_applied(sdir, data, overlap, onnx_sha256=("a", "b", "c")):
     meta = {"training_overlap": overlap, "test_size": 0.3, "input_files": ["/data/real.root"],
-            "onnx_sha256": list(onnx_sha256)}
+            "onnx_sha256": list(onnx_sha256), "validation_fraction": VALIDATION_FRACTION if overlap else None}
     table = pa.Table.from_pandas(data, preserve_index=False)
     table = table.replace_schema_metadata({**table.schema.metadata, APPLIED_META_KEY: json.dumps(meta)})
     path = applied_path(sdir, "m", "data")
@@ -153,29 +156,79 @@ def toy_applied(n_bins=3, seed=5):
             "score": np.concatenate([rng.beta(1, 3, n_bkg), rng.beta(8, 1, n_sig)]),
         }))
     data = pd.concat(parts, ignore_index=True)
-    return data.assign(test_part=rng.uniform(size=len(data)) < 0.3)
+    # As apply marks them: test part 30%, validation part 14% (1/5 of the rest), the remaining 56% trained on.
+    u = rng.uniform(size=len(data))
+    return data.assign(
+        cand_id=np.arange(len(data), dtype=np.int64),
+        test_part=u < 0.3,
+        in_validation=(u >= 0.3) & (u < 0.3 + VALIDATION_FRACTION),
+    )
 
 
-def test_significance_for_model_uses_only_the_test_part_of_training_data(scored_sample, sideband_cfg):
+def injected_signal(r):
+    """Toy truth: 6000 signal per bin in the whole file with score ~ Beta(8, 1), P(score >= t) = 1 - t**8,
+    within +-3 sigma of the peak (99.73%)."""
+    return 6000 * (1 - r["ref_threshold"] ** 8) * 0.9973
+
+
+def test_significance_for_model_never_uses_trained_candidates(scored_sample, sideband_cfg):
     data = toy_applied()
-    # Candidates outside the test part get a huge fake peak: it must not show up.
-    data.loc[~data["test_part"] & (data.index % 3 == 0), "mass_xi"] = np.float32(M)
+    # Candidates of the training part (neither validation nor test) get a huge fake peak: it must not show up.
+    trained = ~data["test_part"] & ~data["in_validation"]
+    data.loc[trained & (data.index % 3 == 0), "mass_xi"] = np.float32(M)
     write_applied(scored_sample, data, overlap=True)
     out, doc = significance_for_model(scored_sample, "m", "data", sideband_cfg)
-    assert doc["count_scale"] == pytest.approx(1 / 0.3)
+    assert doc["count_scale"] == pytest.approx({"validation": 1 / VALIDATION_FRACTION, "test": 1 / 0.3})
     assert out.is_file() and out.with_suffix(".png").is_file() and out.with_name("data_mass.png").is_file()
-    assert len(doc["best"]) == 3
-    # Injected 6000 signal per bin in the whole file with score ~ Beta(8, 1): P(score >= t) = 1 - t**8.
-    # The test part scaled back gives the same within errors.
-    for r in doc["best"]:
-        expected = 6000 * (1 - r["ref_threshold"] ** 8) * 0.9973
-        assert r["signal_ref"] == pytest.approx(expected, rel=0.1)
+    assert len(doc["best"]) == 3 and len(doc["test"]) == 3
+    # Both parts scaled back give the injected signal within errors.
+    for r, t in zip(doc["best"], doc["test"]):
+        assert r["signal_ref"] == pytest.approx(injected_signal(r), rel=0.15)
+        assert t["signal_ref"] == pytest.approx(injected_signal(r), rel=0.1)
+    # MC efficiency at the chosen threshold: the test set (fold -1) differs from the validation fold 0.
+    for t in doc["test"]:
+        e, n = t["eff_signal"], t["n_mc_signal"]
+        assert t["eff_signal_err"] == pytest.approx(np.sqrt(e * (1 - e) / n))  # binomial
+    assert [t["n_mc_signal"] for t in doc["test"]] != [r["n_mc_signal"] for r in doc["best"]]
 
 
-def test_significance_for_model_without_overlap_uses_everything(scored_sample, sideband_cfg):
-    write_applied(scored_sample, toy_applied().drop(columns="test_part"), overlap=False)
+def test_significance_chooses_on_validation_and_measures_on_test(scored_sample, sideband_cfg):
+    data = toy_applied()
+    # A fake peak only in the validation part: it moves the choice (validation numbers), not the test numbers.
+    fake = data["in_validation"] & (data.index % 2 == 0)
+    data.loc[fake, "mass_xi"] = np.float32(M)
+    data.loc[fake, "score"] = 0.999  # passes every scanned threshold
+    write_applied(scored_sample, data, overlap=True)
     _, doc = significance_for_model(scored_sample, "m", "data", sideband_cfg)
-    assert doc["count_scale"] == 1.0
+    for r, t in zip(doc["best"], doc["test"]):
+        assert t["threshold"] == r["threshold"] and t["pt_bin"] == r["pt_bin"]
+        assert r["signal_ref"] > 1.5 * injected_signal(r)
+        assert t["signal_ref"] == pytest.approx(injected_signal(r), rel=0.1)
+
+
+def test_significance_reference_cut_from_the_config(scored_sample, sideband_cfg):
+    write_applied(scored_sample, toy_applied(), overlap=True)
+    sideband_cfg["significance"] = {"ref_signal_eff": 0.8}
+    _, doc = significance_for_model(scored_sample, "m", "data", sideband_cfg)
+    assert doc["settings"]["ref_signal_eff"] == 0.8
+    for r, t in zip(doc["best"], doc["test"]):
+        assert r["ref_eff_signal"] == pytest.approx(0.8, abs=0.01)  # fold 0 MC signal at the reference cut
+        # The yield corrected by the efficiency does not depend on the reference cut.
+        assert t["signal_ref"] == pytest.approx(injected_signal(r), rel=0.1)
+
+
+def test_significance_refuses_applied_file_without_validation_part(scored_sample, sideband_cfg):
+    write_applied(scored_sample, toy_applied().drop(columns="in_validation"), overlap=True)
+    with pytest.raises(ValidationError, match="run cascml apply again"):
+        significance_for_model(scored_sample, "m", "data", sideband_cfg)
+
+
+def test_significance_for_model_without_overlap_splits_the_file_in_halves(scored_sample, sideband_cfg):
+    write_applied(scored_sample, toy_applied().drop(columns=["test_part", "in_validation"]), overlap=False)
+    _, doc = significance_for_model(scored_sample, "m", "data", sideband_cfg)
+    assert doc["count_scale"] == {"validation": 2.0, "test": 2.0}
+    for t, r in zip(doc["test"], doc["best"]):
+        assert t["signal_ref"] == pytest.approx(injected_signal(r), rel=0.1)
 
 
 def test_significance_needs_applied_file_and_sidebands(scored_sample, sideband_cfg):
@@ -194,7 +247,7 @@ def test_main_significance(scored_sample, sideband_cfg, tmp_path, capsys):
     argv = ["significance", "-c", str(config), "--output", str(tmp_path), "--model", "m", "--name", "data"]
     assert main(argv) == 0
     out = capsys.readouterr().out
-    assert "test part only" in out and "S/sqrt(S+B)" in out
+    assert "chosen on the validation part" in out and "test: MC signal eff" in out
 
 
 def fake_export(sdir):
@@ -225,6 +278,9 @@ def test_thresholds_are_the_significance_optimum(significance_done):
     assert out == significance_done / "models" / "m" / "onnx" / THRESHOLDS_FILE
     sig = json.loads((out.parent.parent / "applied" / "data_significance.json").read_text())
     assert doc["thresholds"] == [r["threshold"] for r in sig["best"]]
+    # Efficiency and significance for the analysis come from the test part, not from the choice.
+    assert [b["mc_signal_efficiency"] for b in doc["bins"]] == [t["eff_signal"] for t in sig["test"]]
+    assert [b["significance_expected"] for b in doc["bins"]] == [t["significance_expected"] for t in sig["test"]]
     assert json.loads(out.read_text()) == doc
     assert [b["onnx_file"] for b in doc["bins"]] == ["xi_pt_0.5_1.5.onnx", "xi_pt_1.5_3.onnx", "xi_pt_3_10.onnx"]
     assert [b["sha256"] for b in doc["bins"]] == sig["onnx_sha256"]
@@ -269,5 +325,14 @@ def test_thresholds_refuse_a_bin_without_reference_signal(significance_done):
     sig = json.loads(path.read_text())
     sig["best"][0]["signal_ref"] = -529.0
     path.write_text(json.dumps(sig))
-    with pytest.raises(ValidationError, match=r"pT bins \[0\]: the signal measured at the reference cut is not positive"):
+    with pytest.raises(ValidationError, match=r"pT bins \[0\]: the signal measured at the reference cut \(validation part\) is not positive"):
+        thresholds_for_model(significance_done, "m", "data", "onnx")
+
+
+def test_thresholds_refuse_a_significance_chosen_on_the_test_part(significance_done):
+    path = significance_done / "models" / "m" / "applied" / "data_significance.json"
+    sig = json.loads(path.read_text())
+    del sig["test"]  # as written by cascml before the validation part existed
+    path.write_text(json.dumps(sig))
+    with pytest.raises(ValidationError, match="chose its thresholds on the test part"):
         thresholds_for_model(significance_done, "m", "data", "onnx")
