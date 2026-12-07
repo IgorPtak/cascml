@@ -63,6 +63,12 @@ TOP_LEVEL_KEYS = {
 # Optional keys: may be absent from the analysis config.
 OPTIONAL_TOP_LEVEL_KEYS = {"model_params", "sign_symmetry", "significance"}
 DEFAULT_MODEL_PARAMS = "model_params.yml"
+# Keys allowed in species.<name> and in split; a misspelt optional key (e.g. event_colum) would otherwise be
+# ignored without a word and silently change the samples.
+SPECIES_KEYS = {
+    "mass_window_bit", "signal_flags", "split_by_charge", "pt_bins", "bkg_fraction", "sidebands", "competing_mass_veto",
+}
+SPLIT_KEYS = {"test_size", "n_folds", "random_state", "event_column"}
 
 
 def load_yaml(path):
@@ -137,6 +143,9 @@ def validate_analysis(cfg):
     for sp_name, sp in species.items():
         if not isinstance(sp, dict):
             raise ConfigError(f"species '{sp_name}' must be a mapping")
+        unknown = set(sp) - SPECIES_KEYS
+        if unknown:
+            raise ConfigError(f"species '{sp_name}': unknown keys {sorted(unknown)}; allowed: {sorted(SPECIES_KEYS)}")
         bit = sp.get("mass_window_bit")
         if isinstance(bit, bool) or bit not in (0, 1):
             raise ConfigError(f"species '{sp_name}': mass_window_bit must be 0 (Xi) or 1 (Omega)")
@@ -171,6 +180,9 @@ def validate_analysis(cfg):
         raise ConfigError(f"class 'bkg': source must be one of {', '.join(BKG_SOURCES)}, got {bkg_source!r}")
     _validate_bkg_source(cfg, bkg_source)
 
+    unknown = set(cfg["split"]) - SPLIT_KEYS
+    if unknown:
+        raise ConfigError(f"split: unknown keys {sorted(unknown)}; allowed: {sorted(SPLIT_KEYS)}")
     _require_fraction(cfg["split"].get("test_size"), "split.test_size")
     n_folds = cfg["split"].get("n_folds")
     _require_positive_int(n_folds, "split.n_folds")
