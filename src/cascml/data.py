@@ -10,15 +10,15 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import uproot
-from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.model_selection import KFold, train_test_split
 
 # Key under which cascml stores its metadata in the Parquet schema.
 PARQUET_META_KEY = b"cascml"
 # Bump when the sample columns or metadata change; read_sample rejects other versions.
 # 1: initial format, 2: cand_id column, 3: meta_columns, 4: bkg_fraction applies to the training part only,
-# 5: source column (background from real-data sidebands).
-FORMAT_VERSION = 5
-SAMPLE_COLUMNS_EXTRA = ("pt", "charge", "label", "is_test", "fold", "cand_id", "source")
+# 5: source column (background from real-data sidebands), 6: event_id column, background split by event.
+FORMAT_VERSION = 6
+SAMPLE_COLUMNS_EXTRA = ("pt", "charge", "label", "is_test", "fold", "cand_id", "event_id", "source")
 
 # `source` column: where a candidate comes from.
 SOURCE_MC = 0
@@ -73,6 +73,9 @@ def candidate_columns(cfg):
     """Tree columns of every candidate: features, meta columns, pt, charge, mass windows (no MC flags)."""
     columns = [spec["column"] for spec in cfg["features"].values()]
     columns += [spec["column"] for spec in cfg["meta_columns"].values()]
+    event_column = cfg["split"].get("event_column")
+    if event_column is not None and event_column not in columns:
+        columns.append(event_column)
     return columns + list(BASE_COLUMNS)
 
 
@@ -125,20 +128,50 @@ def passes_veto(frame, veto):
     return dm >= veto["half_width"]
 
 
-def iterate_candidates(trees, columns, step_size, id_offset=0):
-    """Read `trees` chunk by chunk; every chunk gets cand_id = id_offset + global entry number.
+def event_ids(values, cand_id, previous=None):
+    """Event number of every candidate: the cand_id of the first entry of its run of equal `values`.
+
+    The tree creator writes the candidates collision by collision, so the entries of one collision are
+    consecutive and share its centrality; a change of centrality starts a new event. Two neighbouring
+    collisions with the same centrality (rounded to 1%) become one event, which is harmless: a group may
+    be larger, but never splits a collision. `previous` = (last value, last event id) of the preceding
+    chunk, so a collision cut by a chunk boundary keeps one number; returns (ids, new previous).
+    """
+    values = np.asarray(values)
+    cand_id = np.asarray(cand_id, dtype=np.int64)
+    if len(values) == 0:
+        return cand_id.copy(), previous
+    new = np.empty(len(values), dtype=bool)
+    new[0] = previous is None or values[0] != previous[0]
+    new[1:] = values[1:] != values[:-1]
+    start = np.where(new, cand_id, np.int64(-1))
+    if not new[0]:
+        start[0] = previous[1]
+    # cand_id grows along the tree, so the running maximum is the id of the last event start.
+    ids = np.maximum.accumulate(start)
+    return ids, (values[-1], ids[-1])
+
+
+def iterate_candidates(trees, columns, step_size, id_offset=0, event_column=None):
+    """Read `trees` chunk by chunk; every chunk gets cand_id = id_offset + global entry number and event_id.
 
     The entry number counts over all input trees and is assigned before any selection, so it does not
-    depend on the chunk size or on the selection.
+    depend on the chunk size or on the selection. event_id comes from runs of equal `event_column`
+    (see event_ids), also before any selection; without event_column every candidate is its own event.
     """
+    previous = None
     for chunk, report in uproot.iterate(trees, columns, step_size=step_size, library="pd", report=True):
         ids = np.arange(report.global_entry_start, report.global_entry_stop, dtype=np.int64) + id_offset
-        yield chunk.assign(cand_id=ids)
+        if event_column is None:
+            events = ids
+        else:
+            events, previous = event_ids(chunk[event_column].to_numpy(), ids, previous)
+        yield chunk.assign(cand_id=ids, event_id=events)
 
 
 def to_model_frame(chunk, features, meta_columns=None):
     """Build the sample frame: O2 feature names in config order (float32), meta columns (float32, never
-    model inputs), then pt, charge, label, cand_id."""
+    model inputs), then pt, charge, label, cand_id, event_id."""
     out = {}
     for name, spec in features.items():
         values = chunk[spec["column"]].to_numpy(dtype=np.float32)
@@ -151,6 +184,7 @@ def to_model_frame(chunk, features, meta_columns=None):
     out["charge"] = chunk["fCharge"].to_numpy(dtype=np.int8)
     out["label"] = chunk["label"].to_numpy()
     out["cand_id"] = chunk["cand_id"].to_numpy()
+    out["event_id"] = chunk["event_id"].to_numpy()
     return pd.DataFrame(out)
 
 
@@ -173,24 +207,46 @@ def uniform_from_id(cand_id, seed):
     return (z >> np.uint64(11)).astype(np.float64) / 2.0**53
 
 
-def is_background_test(cand_id, test_size, seed):
-    """Test-set membership of a background candidate, from its cand_id alone.
+# Hash seeds, relative to split.random_state: background downsampling (cand_id) uses seed + 0,
+# the test part (event_id) seed + 1, the training fold (event_id) seed + 2.
+TEST_SEED_OFFSET = 1
+FOLD_SEED_OFFSET = 2
+
+
+def is_background_test(event_id, test_size, seed):
+    """Test-set membership of a background candidate, from the event_id of its collision alone.
 
     Known while the input is still read chunk by chunk, so the test background can be kept whole
-    while the training background is downsampled. Uses seed + 1, independent of the downsampling hash.
+    while the training background is downsampled. A whole collision lands on one side: candidates
+    of one collision share V0s and bachelors, and must not be split between training and test.
     """
-    return uniform_from_id(cand_id, seed + 1) < test_size
+    return uniform_from_id(event_id, seed + TEST_SEED_OFFSET) < test_size
 
 
-def downsample_background(frame, fraction, test_size, seed):
-    """Keep all signal, all test background and the training background with uniform_from_id < fraction."""
+def background_fold(event_id, test_size, n_folds, seed):
+    """Fold of a background candidate from its event_id: -1 = test, else 0..n_folds-1 (same for a whole event).
+
+    The same rule in prepare (samples) and apply (validation part of the real data), so fold 0 is
+    a share (1 - test_size) / n_folds of the collisions at every mass, never trained on.
+    """
+    event_id = np.asarray(event_id)
+    fold = np.floor(uniform_from_id(event_id, seed + FOLD_SEED_OFFSET) * n_folds).astype(np.int8)
+    return np.where(is_background_test(event_id, test_size, seed), np.int8(-1), fold)
+
+
+def downsample_background(frame, fraction, split):
+    """Keep all signal, the whole test and validation (fold 0) background and the training background of
+    folds 1.. with uniform_from_id(cand_id) < fraction.
+
+    Validation stays whole, so that it is the same share of the data at every mass (see background_fold).
+    """
     if fraction >= 1:
         return frame
-    ids = frame["cand_id"]
+    fold = background_fold(frame["event_id"], split["test_size"], split["n_folds"], split["random_state"])
     keep = (
-        (frame["label"] == 1)
-        | is_background_test(ids, test_size, seed)
-        | (uniform_from_id(ids, seed) < fraction)
+        (frame["label"] == 1).to_numpy()
+        | (fold <= 0)
+        | (uniform_from_id(frame["cand_id"], split["random_state"]) < fraction)
     )
     return frame[keep].reset_index(drop=True)
 
@@ -213,12 +269,13 @@ def load_species(trees, cfg, species, data_trees=None):
         # The veto is part of the preselection: applied to signal and background alike, and again in apply.
         frame = frame[passes_veto(frame, veto)]
         frame = frame.assign(source=np.int8(source))
-        return downsample_background(frame, sp.get("bkg_fraction", 1.0), split["test_size"], split["random_state"])
+        return downsample_background(frame, sp.get("bkg_fraction", 1.0), split)
 
     columns = required_columns(cfg, species)
     check_columns(trees[0], columns)
     frames = []
-    for chunk in iterate_candidates(trees, columns, step_size):
+    event_column = split.get("event_column")
+    for chunk in iterate_candidates(trees, columns, step_size, event_column=event_column):
         frame = to_model_frame(select_species(chunk, sp), cfg["features"], cfg["meta_columns"])
         if from_data:
             frame = frame[frame["label"] == 1]  # MC background is not used
@@ -230,7 +287,7 @@ def load_species(trees, cfg, species, data_trees=None):
         sidebands = sp["sidebands"]
         columns = candidate_columns(cfg)
         check_columns(data_trees[0], columns)
-        for chunk in iterate_candidates(data_trees, columns, step_size, id_offset=DATA_ID_OFFSET):
+        for chunk in iterate_candidates(data_trees, columns, step_size, DATA_ID_OFFSET, event_column):
             chunk = chunk[in_mass_window(chunk, sp)].assign(label=np.int8(0))
             frame = to_model_frame(chunk, cfg["features"], cfg["meta_columns"])
             frames.append(finish(frame[in_sidebands(frame[sidebands["mass_column"]], sidebands)], SOURCE_DATA))
@@ -248,11 +305,11 @@ def assign_pt_bins(df, edges):
 def split_train_test(df, test_size, n_folds, random_state):
     """Add `is_test` and `fold` separately in every pT bin.
 
-    Signal is split into train/test with an exact stratified split. Background test membership comes from
-    is_background_test (a hash of cand_id), the same rule downsample_background uses to keep the test
-    background whole; with many background candidates its test share is test_size up to binomial
-    fluctuations. Test candidates get fold -1; the training part is split into stratified folds
-    0..n_folds-1 for validation / cross-validation.
+    Signal: an exact random train/test split, then the training part into n_folds equal folds.
+    Background: test and fold from background_fold (a hash of event_id), the rule downsample_background
+    and cascml apply use as well; whole collisions land in one fold, so candidates that share a V0 or a
+    bachelor are never on both sides of a train/validation/test boundary. Its shares are test_size and
+    (1 - test_size) / n_folds up to fluctuations in the number of collisions. Test candidates get fold -1.
     """
     # Series aligned on df.index, so the result does not depend on how the rows are numbered.
     is_test = pd.Series(False, index=df.index)
@@ -263,22 +320,24 @@ def split_train_test(df, test_size, n_folds, random_state):
             raise DataError(f"pT bin {b}: need both signal and background to split, got {counts.to_dict()}")
         signal = (group["label"] == 1).to_numpy()
         bkg_idx = group.index[~signal]
-        bkg_test = is_background_test(group["cand_id"].to_numpy()[~signal], test_size, random_state)
+        bkg_fold = background_fold(group["event_id"].to_numpy()[~signal], test_size, n_folds, random_state)
         try:
             sig_train, sig_test = train_test_split(group.index[signal], test_size=test_size, random_state=random_state)
-            # union() sorts, so the fold split below sees the rows in index order.
-            train_idx = pd.Index(sig_train).union(bkg_idx[~bkg_test])
-            test_idx = pd.Index(sig_test).union(bkg_idx[bkg_test])
-            labels = group.loc[train_idx, "label"]
-            if labels.value_counts().min() < n_folds:
-                # scikit-learn only warns here and would produce folds without signal.
-                raise ValueError(f"training part has {labels.value_counts().to_dict()}, fewer than {n_folds} per class")
-            folds = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=random_state)
-            for k, (_, val_pos) in enumerate(folds.split(train_idx, labels)):
-                fold[train_idx[val_pos]] = k
+            # Sorted, so that the fold split does not depend on the order train_test_split returns.
+            sig_train = pd.Index(sig_train).sort_values()
+            if len(sig_train) < n_folds:
+                raise ValueError(f"{len(sig_train)} training signal candidates, fewer than {n_folds} folds")
+            folds = KFold(n_splits=n_folds, shuffle=True, random_state=random_state)
+            for k, (_, val_pos) in enumerate(folds.split(sig_train)):
+                fold[sig_train[val_pos]] = k
         except ValueError as err:
             raise DataError(f"pT bin {b}: too few candidates to split ({counts.to_dict()}): {err}") from err
-        is_test[test_idx] = True
+        missing = sorted(set(range(n_folds)) - set(bkg_fold.tolist()))
+        if missing:
+            raise DataError(f"pT bin {b}: no background in folds {missing} ({counts.to_dict()}); too few collisions")
+        fold[bkg_idx] = bkg_fold
+        is_test[sig_test] = True
+        is_test[bkg_idx[bkg_fold < 0]] = True
     return df.assign(is_test=is_test, fold=fold)
 
 
@@ -365,6 +424,8 @@ def write_samples(df, cfg, species, input_files, output_root, data_files=()):
         "pt_bins": edges,
         "bins": bins,
         "bkg_fraction": cfg["species"][species].get("bkg_fraction", 1.0),
+        # Tree column whose runs define a collision (None: every candidate is its own event).
+        "event_column": cfg["split"].get("event_column"),
         "bkg_source": bkg_source(cfg),
         "data_input_files": [str(f) for f in data_files],
         # Preselection the analysis must repeat before applying the score thresholds (None: no veto).

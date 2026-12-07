@@ -7,8 +7,30 @@ from pathlib import Path
 import numpy as np
 import xgboost as xgb
 
-from cascml.data import DataError, bin_dir_name, read_manifest, read_sample
+from cascml.data import DataError, bin_dir_name, read_manifest, read_sample, uniform_from_id
 from cascml.validate import SENTINEL_THRESHOLD, scores_path, write_scores
+
+
+# Hash seed offset of the training-background limit (0-2 are used by the sample split, see cascml.data).
+BKG_LIMIT_SEED_OFFSET = 3
+# Model params keys read by cascml itself, never passed to XGBoost.
+CASCML_PARAMS = ("max_bkg_per_signal",)
+
+
+def limit_background(frame, max_per_signal, seed):
+    """`frame` with its background thinned to at most max_per_signal x its signal, by a hash of cand_id.
+
+    For the training folds only: fewer background candidates per signal make every tree split see more
+    signal (as with the 4x of the ALICE analyses) and train faster. None: unchanged.
+    """
+    if max_per_signal is None:
+        return frame
+    signal = frame["label"].to_numpy() == 1
+    n_sig, n_bkg = int(signal.sum()), int((~signal).sum())
+    if n_bkg <= max_per_signal * n_sig:
+        return frame
+    keep = signal | (uniform_from_id(frame["cand_id"], seed + BKG_LIMIT_SEED_OFFSET) < max_per_signal * n_sig / n_bkg)
+    return frame[keep]
 
 
 def feature_matrix(frame, features):
@@ -85,6 +107,7 @@ def train_species(species_dir, xgb_params, model_name, seed, params_file=None, s
     manifest = read_manifest(species_dir)
     features = manifest["features"]
     params = {"random_state": seed, **xgb_params}
+    cascml_params = {key: params.pop(key, None) for key in CASCML_PARAMS}
     flip_columns = [features.index(name) for name in sign_symmetric]
     
     all_cand_ids = []
@@ -93,7 +116,7 @@ def train_species(species_dir, xgb_params, model_name, seed, params_file=None, s
     
     for entry in manifest["bins"]:
         df, _ = read_sample(entry["file"], manifest["sample_hash"])
-        train = df[df["fold"] > 0]
+        train = limit_background(df[df["fold"] > 0], cascml_params["max_bkg_per_signal"], seed)
         val = df[df["fold"] == 0]
         
         X_train, y_train = symmetrized(feature_matrix(train, features), train["label"].to_numpy(), flip_columns)
@@ -129,6 +152,9 @@ def train_species(species_dir, xgb_params, model_name, seed, params_file=None, s
             "n_rounds_trained": n_rounds_trained,
             "best_score": getattr(clf, "best_score", None),
             "scale_pos_weight": bin_params.get("scale_pos_weight"),
+            # Training folds as trained on (after max_bkg_per_signal, before sign symmetrization).
+            "n_train_signal": int((train["label"] == 1).sum()),
+            "n_train_bkg": int((train["label"] == 0).sum()),
             "train_time_s": round(train_time_s, 3),
             "params_resolved": bin_params,
             # On fold 0 as recorded (not doubled); None without sign_symmetry.
@@ -157,6 +183,7 @@ def train_species(species_dir, xgb_params, model_name, seed, params_file=None, s
         "seed": seed,
         "params_file": None if params_file is None else str(params_file),
         "params": params,
+        "max_bkg_per_signal": cascml_params["max_bkg_per_signal"],
         "sign_symmetric": list(sign_symmetric),
         "bins": bin_stats,
     }

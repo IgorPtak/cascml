@@ -18,6 +18,7 @@ from cascml.significance import (
     count_peak_and_bkg,
     fit_background,
     fit_signal_peak,
+    load_applied,
     mass_histogram,
     sideband_bins,
     signal_thresholds,
@@ -160,6 +161,7 @@ def toy_applied(n_bins=3, seed=5):
     u = rng.uniform(size=len(data))
     return data.assign(
         cand_id=np.arange(len(data), dtype=np.int64),
+        event_id=np.arange(len(data), dtype=np.int64),
         test_part=u < 0.3,
         in_validation=(u >= 0.3) & (u < 0.3 + VALIDATION_FRACTION),
     )
@@ -229,6 +231,17 @@ def test_significance_for_model_without_overlap_splits_the_file_in_halves(scored
     assert doc["count_scale"] == {"validation": 2.0, "test": 2.0}
     for t, r in zip(doc["test"], doc["best"]):
         assert t["signal_ref"] == pytest.approx(injected_signal(r), rel=0.1)
+
+
+def test_unseen_file_is_split_in_halves_by_collision(scored_sample):
+    # Collisions of 4 candidates: each lands whole in the validation or in the test half.
+    data = toy_applied().drop(columns=["test_part", "in_validation"])
+    data["event_id"] = data["cand_id"] // 4
+    write_applied(scored_sample, data, overlap=False)
+    parts, _ = load_applied(scored_sample, "m", "data", "mass_xi", seed=42)
+    val, test = (data.loc[parts[k][0].index, "event_id"] for k in ("validation", "test"))
+    assert not set(val) & set(test)
+    assert len(val) / len(data) == pytest.approx(0.5, abs=0.01)
 
 
 def test_significance_needs_applied_file_and_sidebands(scored_sample, sideband_cfg):

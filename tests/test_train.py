@@ -2,13 +2,22 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 import xgboost as xgb
 import yaml
 
 from cascml.cli import ConfigError, main, model_params_for
 from cascml.data import DataError, bin_dir_name, read_manifest, read_sample, write_samples
-from cascml.train import feature_matrix, flip_asymmetry, resolve_params, sign_flipped, symmetrized, train_species
+from cascml.train import (
+    feature_matrix,
+    flip_asymmetry,
+    limit_background,
+    resolve_params,
+    sign_flipped,
+    symmetrized,
+    train_species,
+)
 from cascml.validate import read_scores, scores_path
 
 # Small and single-threaded: fast and bit-for-bit reproducible.
@@ -67,6 +76,43 @@ def test_model_params_accepts_scale_pos_weight(value):
 def test_model_params_rejects_bad_scale_pos_weight(value):
     with pytest.raises(ConfigError, match="scale_pos_weight"):
         model_params_for({"default": {"scale_pos_weight": value}}, "xi")
+
+
+@pytest.mark.parametrize("value", [True, 0, -2, "4"])
+def test_model_params_rejects_bad_max_bkg_per_signal(value):
+    with pytest.raises(ConfigError, match="max_bkg_per_signal"):
+        model_params_for({"default": {"max_bkg_per_signal": value}}, "xi")
+
+
+def test_limit_background_keeps_signal_and_thins_background_to_the_ratio():
+    n = 50_000
+    frame = pd.DataFrame({"label": (np.arange(n) % 10 == 0).astype(np.int8), "cand_id": np.arange(n, dtype=np.int64)})
+    out = limit_background(frame, 4, seed=42)
+    assert (out["label"] == 1).sum() == n // 10
+    assert (out["label"] == 0).sum() == pytest.approx(4 * n // 10, rel=0.03)
+    smaller = limit_background(frame, 2, seed=42)
+    assert set(smaller["cand_id"]) < set(out["cand_id"])  # nested: the same hash
+    assert limit_background(frame, None, seed=42) is frame
+    assert limit_background(frame, 20, seed=42) is frame  # already below the ratio
+
+
+def test_train_species_limits_the_training_background(cfg, tmp_path, make_sample):
+    df = make_sample(cfg, signal_shift=2.0)
+    # One signal in three in the training folds: n_bkg / n_sig = 3 there.
+    drop = (df["fold"] > 0) & (df["label"] == 1) & (df.index % 3 != 0)
+    df = df[~drop].reset_index(drop=True)
+    sdir = write_samples(df, cfg, "xi", [Path("/data/fake.root")], tmp_path).parent
+    params = {**FAST_PARAMS, "scale_pos_weight": "auto", "max_bkg_per_signal": 1.5}
+    _, stats = train_species(sdir, params, "m", seed=42)
+    for b, row in enumerate(stats):
+        n_sig = ((df["pt_bin"] == b) & (df["fold"] > 0) & (df["label"] == 1)).sum()
+        assert row["n_train_signal"] == n_sig
+        assert row["n_train_bkg"] < 2 * n_sig  # ~1.5 x, from 3 x
+        # The weight follows the background actually trained on; XGBoost never sees the cascml key.
+        assert row["scale_pos_weight"] == pytest.approx(row["n_train_bkg"] / n_sig)
+        assert "max_bkg_per_signal" not in row["params_resolved"]
+    meta = json.loads((sdir / "models" / "m" / "train_meta.json").read_text())
+    assert meta["max_bkg_per_signal"] == 1.5
 
 
 def test_model_params_per_species_overrides_default():
