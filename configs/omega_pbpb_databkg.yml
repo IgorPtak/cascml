@@ -1,4 +1,4 @@
-case: omega_pbpb_databkg
+case: omega_pbpb_databkg_xiveto
 
 # Omega PbPb with the background from real-data sidebands (as xi_pbpb_databkg):
 # signal from MC (omega_pbpb inputs), background = real-data candidates with 20 < |m(Lambda K) - m_Omega| < 38 MeV.
@@ -51,6 +51,10 @@ species:
     # (derived-data production cut), so the same sidebands as for the Xi.
     sidebands: {mass_column: mass_omega, pdg_mass: 1.67245, dm_min: 0.020, dm_max: 0.038}
     # No bkg_fraction: ~1.5 M sideband candidates, all are used.
+    # True Xi -> Lambda pi with the pion taken as a kaon also form Omega candidates: 10-14% of the sideband
+    # background, ~50-76% of what is left after the old model's cut. Removed from signal, background and the
+    # applied data (|m(Lambda pi) - m_Xi| < 8 MeV, ~4 sigma of the Xi peak); costs 1.3-3.2% of the Omega signal.
+    competing_mass_veto: {mass_column: mass_xi, pdg_mass: 1.32171, half_width: 0.008}
 
 classes:
   - {name: bkg, source: data_sidebands}
