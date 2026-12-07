@@ -152,7 +152,8 @@ def validate_analysis(cfg):
         fraction = sp.get("bkg_fraction", 1.0)
         if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0 < fraction <= 1:
             raise ConfigError(f"species '{sp_name}': bkg_fraction must be a number in (0, 1], got {fraction!r}")
-        
+        _validate_veto(cfg, sp_name, sp)
+
     classes = cfg["classes"]
     if not isinstance(classes, list) or [c.get("name") for c in classes if isinstance(c, dict)] != ["bkg", "signal"]:
         raise ConfigError("classes must be exactly [bkg, signal] in this order (index 1 = signal in ONNX output)")
@@ -188,6 +189,25 @@ def validate_analysis(cfg):
     for wp in cfg["validation"].get("working_points", []):
         _require_fraction(wp, "validation.working_points")
             
+
+def _validate_veto(cfg, sp_name, sp):
+    """Optional competing_mass_veto: {mass_column (a meta column), pdg_mass, half_width > 0}."""
+    if "competing_mass_veto" not in sp:
+        return
+    veto = sp["competing_mass_veto"]
+    where = f"species '{sp_name}': competing_mass_veto"
+    if not isinstance(veto, dict) or set(veto) != {"mass_column", "pdg_mass", "half_width"}:
+        raise ConfigError(f"{where} must map exactly mass_column, pdg_mass, half_width")
+    if veto["mass_column"] not in cfg["meta_columns"]:
+        raise ConfigError(f"{where}.mass_column {veto['mass_column']!r} is not a meta column")
+    if veto["mass_column"] == (sp.get("sidebands") or {}).get("mass_column"):
+        raise ConfigError(f"{where} uses the species' own mass {veto['mass_column']!r}; it must be the competing one")
+    numbers = [veto["pdg_mass"], veto["half_width"]]
+    if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in numbers):
+        raise ConfigError(f"{where} pdg_mass and half_width must be numbers")
+    if veto["half_width"] <= 0:
+        raise ConfigError(f"{where}.half_width must be positive, got {veto['half_width']}")
+
 
 def _validate_bkg_source(cfg, bkg_source):
     """input.data_files and species sidebands are required with background from data, forbidden with MC."""

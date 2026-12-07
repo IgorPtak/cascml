@@ -144,3 +144,17 @@ def test_training_overlap_needs_the_same_file_list():
     for files in ([Path("/d/a.root")], [Path("/d/b.root"), Path("/d/a.root")]):
         with pytest.raises(DataError, match="exactly"):
             training_overlap(manifest, files)
+
+
+def test_apply_uses_the_competing_mass_veto_of_the_samples(cfg, tmp_path, make_sample, make_ao2d):
+    veto = {"mass_column": "mass_omega", "pdg_mass": 1.67245, "half_width": 0.008}
+    cfg["species"]["xi"]["competing_mass_veto"] = veto
+    sdir = write_samples(make_sample(cfg, signal_shift=1.0), cfg, "xi", [Path("/data/fake.root")], tmp_path).parent
+    train_species(sdir, PARAMS, "m", seed=42)
+    export_species(sdir, "m", cfg["export"]["onnx_dir_name"], opset=15, seed=0)
+    # Entry 0 has m_Omega at the PDG mass (vetoed), entry 1 is far from it.
+    data = make_ao2d([[{"fMOmega": 1.6725}, {"fMOmega": 1.70}]], drop=FLAGS)
+    del cfg["species"]["xi"]["competing_mass_veto"]  # apply follows the samples, not the current config
+    out, df = apply_model(list_trees([data], "DF_", "O2camlcandidates"), cfg, "xi", sdir, "m", "data", [data])
+    assert list(df["cand_id"]) == [DATA_ID_OFFSET + 1]
+    assert json.loads(pq.read_schema(out).metadata[APPLIED_META_KEY])["competing_mass_veto"] == veto

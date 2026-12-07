@@ -199,6 +199,29 @@ def test_load_species_takes_background_from_data_sidebands(make_ao2d, sideband_c
     assert list(out["cand_id"]) == [0, 2, DATA_ID_OFFSET + 1, DATA_ID_OFFSET + 2]
 
 
+def test_load_species_applies_competing_mass_veto(make_ao2d, sideband_cfg):
+    cfg = sideband_cfg
+    cfg["species"]["xi"]["competing_mass_veto"] = {"mass_column": "mass_omega", "pdg_mass": 1.67245, "half_width": 0.008}
+    # |m_Omega - 1.67245| = 0.00005 (vetoed), 0.0086 (kept), 0.03 (kept). No point exactly at 0.008:
+    # the masses are float32, so the boundary itself is not representable.
+    mc = make_ao2d(
+        [[{"fIsXiMinus": True, "fMOmega": 1.6725}, {"fIsXiMinus": True, "fMOmega": 1.68105},
+          {"fIsXiMinus": True, "fMOmega": 1.70245}]],
+        name="mc.root",
+    )
+    # Data sidebands: the first is vetoed, the second kept.
+    data = make_ao2d(
+        [[{"fMXi": 1.35171, "fMOmega": 1.6725}, {"fMXi": 1.29171, "fMOmega": 1.64}]],
+        drop=("fIsXiMinus", "fIsXiPlus", "fIsOmegaMinus", "fIsOmegaPlus"),
+        name="data.root",
+    )
+    out = load_species(
+        list_trees([mc], "DF_", "O2camlcandidates"), cfg, "xi", list_trees([data], "DF_", "O2camlcandidates")
+    )
+    assert list(out["cand_id"]) == [1, 2, DATA_ID_OFFSET + 1]
+    assert list(out["label"]) == [1, 1, 0]
+
+
 def test_load_species_needs_data_files_for_sideband_background(make_ao2d, sideband_cfg):
     mc = make_ao2d([[{"fIsXiMinus": True}]])
     with pytest.raises(DataError, match="data_files"):
@@ -427,6 +450,17 @@ def test_manifest_records_background_source(prepared, sideband_cfg, tmp_path):
     assert manifest["bkg_source"] == "data_sidebands"
     assert manifest["data_input_files"] == data
     assert manifest["sample_hash"] == sample_hash(sideband_cfg, INPUTS, data)
+    assert manifest["competing_mass_veto"] is None
+
+
+def test_manifest_records_competing_mass_veto(prepared, cfg, tmp_path):
+    veto = {"mass_column": "mass_omega", "pdg_mass": 1.67245, "half_width": 0.008}
+    cfg["species"]["xi"]["competing_mass_veto"] = veto
+    manifest = read_manifest(write_samples(prepared, cfg, "xi", INPUTS, tmp_path).parent)
+    assert manifest["competing_mass_veto"] == veto
+    # The veto changes the samples, so it is part of their fingerprint.
+    del cfg["species"]["xi"]["competing_mass_veto"]
+    assert sample_hash(cfg, INPUTS) != manifest["sample_hash"]
 
 
 def test_hash_ignores_model_params(cfg):

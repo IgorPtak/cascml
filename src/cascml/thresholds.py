@@ -9,6 +9,7 @@ files that produced the scores, so a threshold can never be used with another mo
 import json
 from pathlib import Path
 
+from cascml.data import read_manifest
 from cascml.export import sha256
 from cascml.significance import significance_path
 from cascml.validate import ValidationError
@@ -89,6 +90,8 @@ def thresholds_for_model(species_dir, model_name, name, onnx_dir_name):
         "species": sig["species"],
         "sample_hash": sig["sample_hash"],
         "rule": RULE,
+        # Cut to apply before the score threshold, as in the training samples (None: no veto).
+        "competing_mass_veto": read_manifest(species_dir).get("competing_mass_veto"),
         "score": export_meta["signal_output"],
         "chosen_by": {
             "method": "maximum of the expected S/sqrt(S+B), cascml significance",

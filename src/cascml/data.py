@@ -113,6 +113,18 @@ def in_sidebands(mass, sidebands):
     return (dm > sidebands["dm_min"]) & (dm < sidebands["dm_max"])
 
 
+def passes_veto(frame, veto):
+    """Mask of candidates kept by the competing-mass veto: |frame[mass_column] - pdg_mass| >= half_width.
+
+    `veto` is the species' competing_mass_veto config (or None: every candidate is kept). It removes
+    reflections, e.g. true Xi -> Lambda pi that also form an Omega candidate when the pion gets the kaon mass.
+    """
+    if veto is None:
+        return np.ones(len(frame), dtype=bool)
+    dm = np.abs(frame[veto["mass_column"]].to_numpy(dtype=np.float64) - veto["pdg_mass"])
+    return dm >= veto["half_width"]
+
+
 def iterate_candidates(trees, columns, step_size, id_offset=0):
     """Read `trees` chunk by chunk; every chunk gets cand_id = id_offset + global entry number.
 
@@ -188,14 +200,18 @@ def load_species(trees, cfg, species, data_trees=None):
 
     Background source 'mc': signal and background from the MC trees. Source 'data_sidebands': only the
     signal is taken from MC; the background is every real-data candidate (`data_trees`) in the mass
-    sidebands of the species, with cand_id shifted by DATA_ID_OFFSET.
+    sidebands of the species, with cand_id shifted by DATA_ID_OFFSET. Candidates inside the species'
+    competing_mass_veto (if any) are dropped from both.
     """
     sp = cfg["species"][species]
     split = cfg["split"]
     step_size = cfg["input"]["step_size"]
     from_data = bkg_source(cfg) == "data_sidebands"
+    veto = sp.get("competing_mass_veto")
 
     def finish(frame, source):
+        # The veto is part of the preselection: applied to signal and background alike, and again in apply.
+        frame = frame[passes_veto(frame, veto)]
         frame = frame.assign(source=np.int8(source))
         return downsample_background(frame, sp.get("bkg_fraction", 1.0), split["test_size"], split["random_state"])
 
@@ -351,6 +367,8 @@ def write_samples(df, cfg, species, input_files, output_root, data_files=()):
         "bkg_fraction": cfg["species"][species].get("bkg_fraction", 1.0),
         "bkg_source": bkg_source(cfg),
         "data_input_files": [str(f) for f in data_files],
+        # Preselection the analysis must repeat before applying the score thresholds (None: no veto).
+        "competing_mass_veto": cfg["species"][species].get("competing_mass_veto"),
     }
     manifest_path = species_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
