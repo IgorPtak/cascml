@@ -58,30 +58,39 @@ def thresholds_for_model(species_dir, model_name, name, onnx_dir_name):
     edges = sig["pt_bins"]
     if [[b["pt_lo"], b["pt_hi"]] for b in export_meta["bins"]] != [list(p) for p in zip(edges, edges[1:])]:
         raise ValidationError("pT bins of the significance and of the ONNX files differ")
+    if "test" not in sig:
+        raise ValidationError(
+            f"the significance of '{name}' chose its thresholds on the test part (older cascml); "
+            f"run cascml apply --name {name} and cascml significance --name {name} again"
+        )
     best = {r["pt_bin"]: r for r in sig["best"]}
+    test = {r["pt_bin"]: r for r in sig["test"]}
     if sorted(best) != list(range(len(edges) - 1)):
         raise ValidationError(f"the significance has no optimum in pT bins {sorted(set(range(len(edges) - 1)) - set(best))}")
 
     no_signal = {b: round(r["signal_ref"]) for b, r in best.items() if not r["signal_ref"] > 0}
     if no_signal:
         raise ValidationError(
-            f"pT bins {sorted(no_signal)}: the signal measured at the reference cut is not positive "
+            f"pT bins {sorted(no_signal)}: the signal measured at the reference cut (validation part) is not positive "
             f"(N_ref {list(no_signal.values())}), so the expected significance and its optimum are meaningless there"
         )
 
     bins = []
     for b, record in enumerate(export_meta["bins"]):
-        r = best[b]
+        r, t = best[b], test[b]
         bins.append({
             "pt_lo": record["pt_lo"],
             "pt_hi": record["pt_hi"],
             "onnx_file": record["file"],
             "sha256": record["sha256"],
-            "threshold": r["threshold"],
-            "mc_signal_efficiency": r["eff_signal"],
-            "signal_expected": r["signal_expected"],
-            "bkg_expected": r["bkg"],
-            "significance_expected": r["significance_expected"],
+            "threshold": r["threshold"],  # chosen on the validation part
+            # Measured at that threshold on the test part (MC fold -1, real-data test part):
+            "mc_signal_efficiency": t["eff_signal"],
+            "mc_signal_efficiency_err": t["eff_signal_err"],
+            "signal_expected": t["signal_expected"],
+            "bkg_expected": t["bkg"],
+            "significance_expected": t["significance_expected"],
+            "significance_measured": t["significance_measured"],
             "at_grid_edge": r["at_grid_edge"],
         })
     doc = {
@@ -94,7 +103,8 @@ def thresholds_for_model(species_dir, model_name, name, onnx_dir_name):
         "competing_mass_veto": read_manifest(species_dir).get("competing_mass_veto"),
         "score": export_meta["signal_output"],
         "chosen_by": {
-            "method": "maximum of the expected S/sqrt(S+B), cascml significance",
+            "method": "maximum of the expected S/sqrt(S+B) on the validation part, cascml significance; "
+                      "efficiency and significance measured on the test part",
             "applied": name,
             "input_files": sig["input_files"],
             "settings": sig["settings"],

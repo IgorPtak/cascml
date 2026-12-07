@@ -468,6 +468,8 @@ def test_hash_ignores_sign_symmetry(cfg):
     base = sample_hash(cfg, INPUTS)
     cfg["sign_symmetry"] = {"features": ["dcapostopv"]}
     assert sample_hash(cfg, INPUTS) == base
+    cfg["significance"] = {"ref_signal_eff": 0.8}  # used only after training
+    assert sample_hash(cfg, INPUTS) == base
 
 
 def test_hash_ignores_model_params(cfg):

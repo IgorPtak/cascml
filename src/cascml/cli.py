@@ -61,7 +61,7 @@ TOP_LEVEL_KEYS = {
 }
 
 # Optional keys: may be absent from the analysis config.
-OPTIONAL_TOP_LEVEL_KEYS = {"model_params", "sign_symmetry"}
+OPTIONAL_TOP_LEVEL_KEYS = {"model_params", "sign_symmetry", "significance"}
 DEFAULT_MODEL_PARAMS = "model_params.yml"
 
 
@@ -115,6 +115,11 @@ def validate_analysis(cfg):
             )
 
     _validate_sign_symmetry(cfg)
+    significance = cfg.get("significance", {})
+    if not isinstance(significance, dict) or not set(significance) <= {"ref_signal_eff"}:
+        raise ConfigError("significance may only contain ref_signal_eff")
+    if "ref_signal_eff" in significance:
+        _require_fraction(significance["ref_signal_eff"], "significance.ref_signal_eff")
 
     meta_columns = cfg["meta_columns"]
     if not isinstance(meta_columns, dict):
@@ -426,16 +431,23 @@ def run_significance(args):
     for sp_name in cfg["species"]:
         path, doc = significance_for_model(output_root / cfg["case"] / sp_name, args.model, args.name, cfg)
         print(f"species {sp_name}, model {args.model}, data {args.name}: {path}")
-        if doc["count_scale"] != 1:
-            print(f"  data file used in training: test part only, counts x {doc['count_scale']:.3g}")
+        scale = doc["count_scale"]
+        print(
+            f"  threshold chosen on the validation part (counts x {scale['validation']:.3g}), "
+            f"numbers from the test part (counts x {scale['test']:.3g})"
+        )
         edges = doc["pt_bins"]
+        test = {r["pt_bin"]: r for r in doc["test"]}
         for r in doc["best"]:
             b = r["pt_bin"]
+            t = test[b]
             print(
                 f"  pT [{edges[b]}, {edges[b + 1]}): window ±{r['peak_half_window'] * 1e3:.1f} MeV; "
-                f"best score >= {r['threshold']:.4f} (MC signal eff {r['eff_signal']:.3f}): "
-                f"S {r['signal_expected']:.0f}, B {r['bkg']:.0f} ± {r['bkg_err']:.0f}, "
-                f"S/sqrt(S+B) {r['significance_expected']:.1f} (measured {r['significance_measured']:.1f})"
+                f"best score >= {r['threshold']:.4f} (validation: MC signal eff {r['eff_signal']:.3f}, "
+                f"S/sqrt(S+B) {r['significance_expected']:.1f}); "
+                f"test: MC signal eff {t['eff_signal']:.3f} ± {t['eff_signal_err']:.3f}, "
+                f"S {t['signal_expected']:.0f}, B {t['bkg']:.0f} ± {t['bkg_err']:.0f}, "
+                f"S/sqrt(S+B) {t['significance_expected']:.1f} (measured {t['significance_measured']:.1f})"
                 + (" [maximum at the edge of the scan]" if r["at_grid_edge"] else "")
                 + (" [no signal at the reference cut: expected significance meaningless]" if not r["signal_ref"] > 0 else "")
             )

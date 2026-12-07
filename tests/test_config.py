@@ -222,3 +222,23 @@ def test_invalid_sign_symmetry_raises(cfg, value, message):
     cfg["sign_symmetry"] = value
     with pytest.raises(ConfigError, match=message):
         validate_analysis(cfg)
+
+
+def test_significance_ref_signal_eff_passes(cfg):
+    cfg["significance"] = {"ref_signal_eff": 0.8}
+    validate_analysis(cfg)
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        pytest.param({"ref_signal_eff": 1.0}, r"in \(0, 1\)", id="one"),
+        pytest.param({"ref_signal_eff": "0.8"}, r"in \(0, 1\)", id="string"),
+        pytest.param({"ref_eff": 0.8}, "only contain ref_signal_eff", id="unknown-key"),
+        pytest.param(0.8, "only contain ref_signal_eff", id="not-a-mapping"),
+    ],
+)
+def test_invalid_significance_section_raises(cfg, value, message):
+    cfg["significance"] = value
+    with pytest.raises(ConfigError, match=message):
+        validate_analysis(cfg)

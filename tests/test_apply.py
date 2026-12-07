@@ -7,7 +7,7 @@ import pytest
 import xgboost as xgb
 import yaml
 
-from cascml.apply import APPLIED_META_KEY, apply_model, applied_path, training_overlap
+from cascml.apply import APPLIED_META_KEY, apply_model, applied_path, training_overlap, validation_pick
 from cascml.cli import main
 from cascml.data import (
     DATA_ID_OFFSET,
@@ -121,7 +121,8 @@ def test_apply_marks_candidates_used_in_training(cfg, tmp_path, make_sample, dat
     df.loc[rows, "cand_id"] = ids
     df.loc[rows, "source"] = np.int8(SOURCE_DATA)
     df.loc[rows, "is_test"] = test
-    df.loc[rows, "fold"] = np.where(test, -1, 1).astype(np.int8)
+    in_fold0 = ~test & (np.arange(40) % 5 == 0)  # validation fold of the training part
+    df.loc[rows, "fold"] = np.where(test, -1, np.where(in_fold0, 0, 1)).astype(np.int8)
     sdir = write_samples(df, cfg, "xi", [Path("/data/mc.root")], tmp_path, data_files=[data_file]).parent
     train_species(sdir, PARAMS, "m", seed=42)
     export_species(sdir, "m", cfg["export"]["onnx_dir_name"], opset=15, seed=0)
@@ -134,7 +135,18 @@ def test_apply_marks_candidates_used_in_training(cfg, tmp_path, make_sample, dat
     assert applied["in_training"].tolist() == [c in used for c in applied["cand_id"]]
     assert applied["test_part"].tolist() == is_background_test(applied["cand_id"], test_size, seed).tolist()
     assert not (applied["in_training"] & applied["test_part"]).any()
-    assert json.loads(pq.read_schema(out).metadata[APPLIED_META_KEY])["training_overlap"] is True
+    meta = json.loads(pq.read_schema(out).metadata[APPLIED_META_KEY])
+    assert meta["training_overlap"] is True
+    # Validation part: fold 0 of the sample, plus the same share (1 / n_folds) of the candidates that are in
+    # neither the sample nor the test part, picked by an independent cand_id hash.
+    n_folds = cfg["split"]["n_folds"]
+    fold0 = set(ids[in_fold0])
+    unseen = ~applied["in_training"] & ~applied["test_part"]
+    picked = validation_pick(applied["cand_id"].to_numpy(), 1 / n_folds, seed)
+    expected = [c in fold0 or (u and p) for c, u, p in zip(applied["cand_id"], unseen, picked)]
+    assert applied["in_validation"].tolist() == expected
+    assert not (applied["in_validation"] & applied["test_part"]).any()
+    assert meta["validation_fraction"] == pytest.approx((1 - test_size) / n_folds)
 
 
 def test_training_overlap_needs_the_same_file_list():

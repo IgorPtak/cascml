@@ -64,6 +64,12 @@ species:
     # applied data (|m(Lambda pi) - m_Xi| < 8 MeV, ~4 sigma of the Xi peak); costs 1.3-3.2% of the Omega signal.
     competing_mass_veto: {mass_column: mass_xi, pdg_mass: 1.32171, half_width: 0.008}
 
+# cascml significance: the Omega yield is measured at a cut keeping 80% of the MC signal (default 99%).
+# At 99% B/S reaches ~80 and N_ref came out negative (0.5-1.5 GeV/c) or ~50% / ~30% too high (1.5-3, 3-10).
+# The efficiency-corrected yield N_ref / eff_ref is stable from ~90% down; 80% is on that plateau (2026-12-07).
+significance:
+  ref_signal_eff: 0.8
+
 classes:
   - {name: bkg, source: data_sidebands}
   - {name: signal, source: mc}
