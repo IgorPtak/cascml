@@ -390,6 +390,7 @@ def run_significance(args):
                 f"S {r['signal_expected']:.0f}, B {r['bkg']:.0f} ± {r['bkg_err']:.0f}, "
                 f"S/sqrt(S+B) {r['significance_expected']:.1f} (measured {r['significance_measured']:.1f})"
                 + (" [maximum at the edge of the scan]" if r["at_grid_edge"] else "")
+                + (" [no signal at the reference cut: expected significance meaningless]" if not r["signal_ref"] > 0 else "")
             )
     return 0
 
