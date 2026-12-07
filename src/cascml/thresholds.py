@@ -10,6 +10,9 @@ import json
 from pathlib import Path
 
 from cascml.data import read_manifest
+
+# Manifest keys with the cuts the analysis must repeat before the score threshold.
+PRESELECTION_KEYS = ("tree_creator_cuts", "preselection", "competing_mass_veto")
 from cascml.export import sha256
 from cascml.significance import significance_path
 from cascml.validate import ValidationError
@@ -93,14 +96,16 @@ def thresholds_for_model(species_dir, model_name, name, onnx_dir_name):
             "significance_measured": t["significance_measured"],
             "at_grid_edge": r["at_grid_edge"],
         })
+    manifest = read_manifest(species_dir)
     doc = {
         "model": model_name,
         "case": sig["case"],
         "species": sig["species"],
         "sample_hash": sig["sample_hash"],
         "rule": RULE,
-        # Cut to apply before the score threshold, as in the training samples (None: no veto).
-        "competing_mass_veto": read_manifest(species_dir).get("competing_mass_veto"),
+        # Cuts to apply before the score threshold, as in the training samples: the tree creator cuts, the
+        # preselection (None: none) and the competing-mass veto (None: no veto).
+        **{key: manifest.get(key) for key in PRESELECTION_KEYS},
         "score": export_meta["signal_output"],
         "chosen_by": {
             "method": "maximum of the expected S/sqrt(S+B) on the validation part, cascml significance; "

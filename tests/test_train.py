@@ -303,7 +303,7 @@ def test_main_train_picks_model_params_file(
         argv += ["-p", str(tmp_path / cli)]
     assert main(argv) == 0
     meta = json.loads((sdir / "models" / "m" / "train_meta.json").read_text())
-    assert meta["params_file"] == str((tmp_path / expected_file).resolve())
+    assert meta["params_file"] == Path(expected_file).name  # the name only, not the local path
     assert meta["params"]["n_estimators"] == expected_trees
 
 

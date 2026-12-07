@@ -14,8 +14,9 @@ from cascml.data import (
     DataError,
     assign_pt_bins,
     check_guards,
-    background_fold,
+    event_fold,
     downsample_background,
+    passes_preselection,
     event_ids,
     is_background_test,
     list_trees,
@@ -201,6 +202,37 @@ def test_load_species_takes_background_from_data_sidebands(make_ao2d, sideband_c
     assert list(out["cand_id"]) == [0, 2, DATA_ID_OFFSET + 1, DATA_ID_OFFSET + 2]
 
 
+def test_passes_preselection_bounds():
+    frame = pd.DataFrame({"x": [-6.0, -5.0, 0.0, 5.0, 6.0, np.nan], "y": [10, 49, 50, 51, 200, 60]})
+    assert passes_preselection(frame, [{"column": "x", "abs_max": 5}]).tolist() == [False, True, True, True, False, False]
+    both = [{"column": "x", "min": -5, "max": 5.5}, {"column": "y", "min": 50}]
+    assert passes_preselection(frame, both).tolist() == [False, False, True, True, False, False]
+    assert passes_preselection(frame, None).all() and passes_preselection(frame, []).all()
+
+
+def test_load_species_applies_preselection_to_mc_and_data(make_ao2d, sideband_cfg):
+    # TPC rows >= 50 (cut upstream in the real data, not in the MC) and the bachelor pion PID band.
+    cfg = sideband_cfg
+    cfg["species"]["xi"]["preselection"] = [
+        {"column": "fBachTPCRows", "min": 50}, {"column": "fBachTPCSigmaPi", "abs_max": 5},
+    ]
+    mc = make_ao2d(
+        [[{"fIsXiMinus": True, "fBachTPCRows": 0.0},  # ITS-only bachelor: not in the data, dropped
+          {"fIsXiMinus": True, "fBachTPCSigmaPi": 6.0},  # outside the PID band: dropped
+          {"fIsXiMinus": True}]],
+        name="mc.root",
+    )
+    data = make_ao2d(
+        [[{"fMXi": 1.35171, "fBachTPCSigmaPi": -7.0}, {"fMXi": 1.29171}]],
+        drop=("fIsXiMinus", "fIsXiPlus", "fIsOmegaMinus", "fIsOmegaPlus"),
+        name="data.root",
+    )
+    out = load_species(
+        list_trees([mc], "DF_", "O2camlcandidates"), cfg, "xi", list_trees([data], "DF_", "O2camlcandidates")
+    )
+    assert list(out["cand_id"]) == [2, DATA_ID_OFFSET + 1]
+
+
 def test_load_species_applies_competing_mass_veto(make_ao2d, sideband_cfg):
     cfg = sideband_cfg
     cfg["species"]["xi"]["competing_mass_veto"] = {"mass_column": "mass_omega", "pdg_mass": 1.67245, "half_width": 0.008}
@@ -293,26 +325,25 @@ def test_split_is_stratified_per_bin(binned):
     out = split_train_test(binned, 0.3, 5, 42)
     for _, group in out.groupby("pt_bin"):
         signal = group["label"] == 1
-        # Signal: exact split; background: hash of event_id, test_size up to fluctuations of ~2500 collisions.
-        assert abs(group.loc[signal, "is_test"].mean() - 0.3) < 0.001
+        # Hash of event_id: test_size up to fluctuations of ~2500 collisions per bin, for both classes.
+        assert abs(group.loc[signal, "is_test"].mean() - 0.3) < 0.04
         assert abs(group.loc[~signal, "is_test"].mean() - 0.3) < 0.04
         sig_frac_train = group.loc[~group["is_test"], "label"].mean()
         sig_frac_test = group.loc[group["is_test"], "label"].mean()
         assert abs(sig_frac_train - sig_frac_test) < 0.03
 
 
-def test_background_split_is_the_event_hash(binned):
+def test_split_is_the_event_hash(binned):
     out = split_train_test(binned, 0.3, 5, 42)
-    bkg = out[out["label"] == 0]
-    assert (bkg["is_test"].to_numpy() == is_background_test(bkg["event_id"], 0.3, 42)).all()
-    assert (bkg["fold"].to_numpy() == background_fold(bkg["event_id"], 0.3, 5, 42)).all()
+    assert (out["is_test"].to_numpy() == is_background_test(out["event_id"], 0.3, 42)).all()
+    assert (out["fold"].to_numpy() == event_fold(out["event_id"], 0.3, 5, 42)).all()
 
 
-def test_split_keeps_the_background_of_a_collision_together(binned):
-    # Candidates of one collision share V0s and bachelors: never in two folds (test = fold -1).
+def test_split_keeps_a_collision_together(binned):
+    # Candidates of one collision share V0s and bachelors: never in two folds (test = fold -1),
+    # signal and background alike.
     out = split_train_test(binned, 0.3, 5, 42)
-    bkg = out[out["label"] == 0]
-    assert (bkg.groupby("event_id")["fold"].nunique() == 1).all()
+    assert (out.groupby("event_id")["fold"].nunique() == 1).all()
 
 
 def test_folds_cover_training_part_only(binned):
@@ -324,11 +355,9 @@ def test_folds_cover_training_part_only(binned):
 def test_folds_are_balanced(binned):
     out = split_train_test(binned, 0.3, 5, 42)
     for _, group in out[~out["is_test"]].groupby("pt_bin"):
-        signal = group["label"] == 1
-        sig_sizes = group.loc[signal, "fold"].value_counts()
-        assert sig_sizes.max() - sig_sizes.min() <= 1  # exact for the signal
-        bkg_share = group.loc[~signal, "fold"].value_counts(normalize=True)
-        assert bkg_share.max() - bkg_share.min() < 0.05  # collisions: up to fluctuations
+        for _, part in group.groupby("label"):
+            share = part["fold"].value_counts(normalize=True)
+            assert share.max() - share.min() < 0.07  # collisions: up to fluctuations
 
 
 def test_split_is_reproducible(binned):
@@ -356,7 +385,7 @@ def test_split_rejects_bin_without_both_classes():
 def test_split_rejects_bin_too_small_for_folds():
     df = pd.DataFrame({"pt_bin": np.zeros(10, dtype=np.int8), "label": np.array([1] * 3 + [0] * 7, dtype=np.int8),
                        "cand_id": np.arange(10, dtype=np.int64), "event_id": np.arange(10, dtype=np.int64)})
-    with pytest.raises(DataError, match="too few candidates"):
+    with pytest.raises(DataError, match="no signal in folds"):
         split_train_test(df, 0.3, 5, 42)
 
 
@@ -459,7 +488,8 @@ def test_samples_roundtrip(prepared, cfg, tmp_path):
     assert manifest["features"] == list(cfg["features"]) and manifest["meta_columns"] == meta_columns
     assert df["cascradius"].dtype == np.float32 and df["label"].dtype == np.int8 and df["fold"].dtype == np.int8
     assert list(df["cand_id"]) == [100, 101] and df["cand_id"].dtype == np.int64
-    assert (meta["pt_lo"], meta["pt_hi"], meta["input_files"]) == (0.5, 1.5, INPUTS)
+    # Input files by name and size, not by local path (size None: the file does not exist here).
+    assert (meta["pt_lo"], meta["pt_hi"], meta["input_files"]) == (0.5, 1.5, [{"name": "AO2D_1.root", "size": None}])
     assert meta["format_version"] == FORMAT_VERSION
 
 
@@ -494,9 +524,10 @@ def test_manifest_records_background_source(prepared, sideband_cfg, tmp_path):
     data = ["/data/real.root"]
     manifest = read_manifest(write_samples(prepared, sideband_cfg, "xi", INPUTS, tmp_path, data).parent)
     assert manifest["bkg_source"] == "data_sidebands"
-    assert manifest["data_input_files"] == data
+    assert manifest["data_input_files"] == [{"name": "real.root", "size": None}]
     assert manifest["sample_hash"] == sample_hash(sideband_cfg, INPUTS, data)
-    assert manifest["competing_mass_veto"] is None
+    assert manifest["competing_mass_veto"] is None and manifest["preselection"] is None
+    assert manifest["tree_creator_cuts"] == sideband_cfg["tree_creator_cuts"]
 
 
 def test_manifest_records_competing_mass_veto(prepared, cfg, tmp_path):
@@ -556,8 +587,8 @@ def test_downsample_keeps_signal_test_and_validation_and_fraction_of_training_ba
                           "cand_id": np.arange(n, dtype=np.int64), "event_id": np.arange(n, dtype=np.int64) // 3})
     out = downsample_background(frame, 0.2, SPLIT)
     assert (out["label"] == 1).sum() == n // 4
-    fold_in = pd.Series(background_fold(frame.loc[frame["label"] == 0, "event_id"], 0.3, 5, 42)).value_counts()
-    fold_out = pd.Series(background_fold(out.loc[out["label"] == 0, "event_id"], 0.3, 5, 42)).value_counts()
+    fold_in = pd.Series(event_fold(frame.loc[frame["label"] == 0, "event_id"], 0.3, 5, 42)).value_counts()
+    fold_out = pd.Series(event_fold(out.loc[out["label"] == 0, "event_id"], 0.3, 5, 42)).value_counts()
     # Test (-1) and validation (0) are kept whole: the validation share stays (1 - test_size) / n_folds.
     assert (fold_out[-1], fold_out[0]) == (fold_in[-1], fold_in[0])
     trained = [1, 2, 3, 4]
@@ -594,7 +625,7 @@ def test_downsampling_spares_test_and_validation_background(make_ao2d, cfg):
     out = split_train_test(df, split["test_size"], split["n_folds"], split["random_state"])
     # No split.event_column: every candidate is its own collision (event_id = cand_id).
     all_bkg_ids = np.array([i for i in range(4000) if i % 10 != 0])
-    all_folds = background_fold(all_bkg_ids, split["test_size"], split["n_folds"], split["random_state"])
+    all_folds = event_fold(all_bkg_ids, split["test_size"], split["n_folds"], split["random_state"])
     bkg = out[out["label"] == 0]
     for k in (-1, 0):  # test and validation kept whole
         assert set(bkg.loc[bkg["fold"] == k, "cand_id"]) == set(all_bkg_ids[all_folds == k])
@@ -622,7 +653,7 @@ def test_main_prepare_with_data_sidebands(make_ao2d, sideband_cfg, tmp_path, cap
     assert main(argv) == 0
     assert "background from sidebands" in capsys.readouterr().out
     manifest = read_manifest(tmp_path / sideband_cfg["case"] / "xi")
-    assert manifest["data_input_files"] == [str(data)]
+    assert manifest["data_input_files"] == [{"name": data.name, "size": data.stat().st_size}]
     df, _ = read_sample(manifest["bins"][0]["file"], manifest["sample_hash"])
     assert (df.groupby("source")["label"].agg(["size", "sum"]).to_dict("list")) == {"size": [40, 60], "sum": [40, 0]}
     bkg = df[df["source"] == SOURCE_DATA]

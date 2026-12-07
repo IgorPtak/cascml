@@ -10,14 +10,14 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import uproot
-from sklearn.model_selection import KFold, train_test_split
 
 # Key under which cascml stores its metadata in the Parquet schema.
 PARQUET_META_KEY = b"cascml"
 # Bump when the sample columns or metadata change; read_sample rejects other versions.
 # 1: initial format, 2: cand_id column, 3: meta_columns, 4: bkg_fraction applies to the training part only,
-# 5: source column (background from real-data sidebands), 6: event_id column, background split by event.
-FORMAT_VERSION = 6
+# 5: source column (background from real-data sidebands), 6: event_id column, background split by event,
+# 7: preselection, signal also split by event, input files identified by name and size.
+FORMAT_VERSION = 7
 SAMPLE_COLUMNS_EXTRA = ("pt", "charge", "label", "is_test", "fold", "cand_id", "event_id", "source")
 
 # `source` column: where a candidate comes from.
@@ -69,20 +69,22 @@ def list_trees(files, df_prefix, tree):
     return paths
 
 
-def candidate_columns(cfg):
-    """Tree columns of every candidate: features, meta columns, pt, charge, mass windows (no MC flags)."""
+def candidate_columns(cfg, preselection=None):
+    """Tree columns of every candidate: features, meta columns, the event column, the columns of
+    `preselection` (a species' list of cuts), pt, charge, mass windows (no MC flags)."""
     columns = [spec["column"] for spec in cfg["features"].values()]
     columns += [spec["column"] for spec in cfg["meta_columns"].values()]
-    event_column = cfg["split"].get("event_column")
-    if event_column is not None and event_column not in columns:
-        columns.append(event_column)
+    extra = [cfg["split"].get("event_column")] + [cut["column"] for cut in preselection or []]
+    for column in extra:
+        if column is not None and column not in columns:
+            columns.append(column)
     return columns + list(BASE_COLUMNS)
 
 
 def required_columns(cfg, species):
     """Tree columns needed to build the MC sample for `species`."""
     sp = cfg["species"][species]
-    return candidate_columns(cfg) + [sp["signal_flags"]["minus"], sp["signal_flags"]["plus"]]
+    return candidate_columns(cfg, sp.get("preselection")) + [sp["signal_flags"]["minus"], sp["signal_flags"]["plus"]]
 
 
 def bkg_source(cfg):
@@ -152,6 +154,26 @@ def event_ids(values, cand_id, previous=None):
     return ids, (values[-1], ids[-1])
 
 
+def passes_preselection(frame, cuts):
+    """Mask of candidates passing every cut of a species' preselection (cuts on tree columns).
+
+    Each cut is {column, min, max, abs_max} with at least one bound: min <= x, x <= max, |x| <= abs_max.
+    Applied to MC and real data alike, in prepare and in apply, so that both see the same candidates as the
+    analysis: e.g. TPC rows >= 50 (cut upstream in the real data, not in the MC) and a TPC PID band.
+    NaN fails every cut. None or []: every candidate passes.
+    """
+    keep = np.ones(len(frame), dtype=bool)
+    for cut in cuts or []:
+        x = frame[cut["column"]].to_numpy(dtype=np.float64)
+        if "min" in cut:
+            keep &= x >= cut["min"]
+        if "max" in cut:
+            keep &= x <= cut["max"]
+        if "abs_max" in cut:
+            keep &= np.abs(x) <= cut["abs_max"]
+    return keep
+
+
 def iterate_candidates(trees, columns, step_size, id_offset=0, event_column=None):
     """Read `trees` chunk by chunk; every chunk gets cand_id = id_offset + global entry number and event_id.
 
@@ -214,7 +236,7 @@ FOLD_SEED_OFFSET = 2
 
 
 def is_background_test(event_id, test_size, seed):
-    """Test-set membership of a background candidate, from the event_id of its collision alone.
+    """Test-set membership of a candidate, from the event_id of its collision alone.
 
     Known while the input is still read chunk by chunk, so the test background can be kept whole
     while the training background is downsampled. A whole collision lands on one side: candidates
@@ -223,8 +245,8 @@ def is_background_test(event_id, test_size, seed):
     return uniform_from_id(event_id, seed + TEST_SEED_OFFSET) < test_size
 
 
-def background_fold(event_id, test_size, n_folds, seed):
-    """Fold of a background candidate from its event_id: -1 = test, else 0..n_folds-1 (same for a whole event).
+def event_fold(event_id, test_size, n_folds, seed):
+    """Fold of a candidate from its event_id: -1 = test, else 0..n_folds-1 (the same for a whole collision).
 
     The same rule in prepare (samples) and apply (validation part of the real data), so fold 0 is
     a share (1 - test_size) / n_folds of the collisions at every mass, never trained on.
@@ -238,11 +260,11 @@ def downsample_background(frame, fraction, split):
     """Keep all signal, the whole test and validation (fold 0) background and the training background of
     folds 1.. with uniform_from_id(cand_id) < fraction.
 
-    Validation stays whole, so that it is the same share of the data at every mass (see background_fold).
+    Validation stays whole, so that it is the same share of the data at every mass (see event_fold).
     """
     if fraction >= 1:
         return frame
-    fold = background_fold(frame["event_id"], split["test_size"], split["n_folds"], split["random_state"])
+    fold = event_fold(frame["event_id"], split["test_size"], split["n_folds"], split["random_state"])
     keep = (
         (frame["label"] == 1).to_numpy()
         | (fold <= 0)
@@ -257,13 +279,14 @@ def load_species(trees, cfg, species, data_trees=None):
     Background source 'mc': signal and background from the MC trees. Source 'data_sidebands': only the
     signal is taken from MC; the background is every real-data candidate (`data_trees`) in the mass
     sidebands of the species, with cand_id shifted by DATA_ID_OFFSET. Candidates inside the species'
-    competing_mass_veto (if any) are dropped from both.
+    competing_mass_veto (if any) or failing its preselection are dropped from both.
     """
     sp = cfg["species"][species]
     split = cfg["split"]
     step_size = cfg["input"]["step_size"]
     from_data = bkg_source(cfg) == "data_sidebands"
     veto = sp.get("competing_mass_veto")
+    preselection = sp.get("preselection")
 
     def finish(frame, source):
         # The veto is part of the preselection: applied to signal and background alike, and again in apply.
@@ -276,7 +299,9 @@ def load_species(trees, cfg, species, data_trees=None):
     frames = []
     event_column = split.get("event_column")
     for chunk in iterate_candidates(trees, columns, step_size, event_column=event_column):
-        frame = to_model_frame(select_species(chunk, sp), cfg["features"], cfg["meta_columns"])
+        chunk = select_species(chunk, sp)
+        chunk = chunk[passes_preselection(chunk, preselection)]
+        frame = to_model_frame(chunk, cfg["features"], cfg["meta_columns"])
         if from_data:
             frame = frame[frame["label"] == 1]  # MC background is not used
         frames.append(finish(frame, SOURCE_MC))
@@ -285,10 +310,11 @@ def load_species(trees, cfg, species, data_trees=None):
         if not data_trees:
             raise DataError("background source 'data_sidebands' needs real-data input files (input.data_files)")
         sidebands = sp["sidebands"]
-        columns = candidate_columns(cfg)
+        columns = candidate_columns(cfg, preselection)
         check_columns(data_trees[0], columns)
         for chunk in iterate_candidates(data_trees, columns, step_size, DATA_ID_OFFSET, event_column):
-            chunk = chunk[in_mass_window(chunk, sp)].assign(label=np.int8(0))
+            chunk = chunk[in_mass_window(chunk, sp) & passes_preselection(chunk, preselection)]
+            chunk = chunk.assign(label=np.int8(0))
             frame = to_model_frame(chunk, cfg["features"], cfg["meta_columns"])
             frames.append(finish(frame[in_sidebands(frame[sidebands["mass_column"]], sidebands)], SOURCE_DATA))
     return pd.concat(frames, ignore_index=True)
@@ -303,42 +329,25 @@ def assign_pt_bins(df, edges):
 
 
 def split_train_test(df, test_size, n_folds, random_state):
-    """Add `is_test` and `fold` separately in every pT bin.
+    """Add `is_test` and `fold` (event_fold of event_id) to signal and background alike.
 
-    Signal: an exact random train/test split, then the training part into n_folds equal folds.
-    Background: test and fold from background_fold (a hash of event_id), the rule downsample_background
-    and cascml apply use as well; whole collisions land in one fold, so candidates that share a V0 or a
-    bachelor are never on both sides of a train/validation/test boundary. Its shares are test_size and
-    (1 - test_size) / n_folds up to fluctuations in the number of collisions. Test candidates get fold -1.
+    Whole collisions land in one fold, so candidates that share a V0 or a bachelor are never on both sides of
+    a train/validation/test boundary; the rule is the one downsample_background and cascml apply use. The
+    shares are test_size and (1 - test_size) / n_folds up to fluctuations in the number of collisions.
+    Raise DataError if a pT bin lacks signal or background in any fold (too few collisions).
     """
-    # Series aligned on df.index, so the result does not depend on how the rows are numbered.
-    is_test = pd.Series(False, index=df.index)
-    fold = pd.Series(-1, index=df.index, dtype=np.int8)
+    fold = event_fold(df["event_id"].to_numpy(), test_size, n_folds, random_state)
     for b, group in df.groupby("pt_bin"):
-        counts = group["label"].value_counts()
-        if len(counts) < 2:
-            raise DataError(f"pT bin {b}: need both signal and background to split, got {counts.to_dict()}")
-        signal = (group["label"] == 1).to_numpy()
-        bkg_idx = group.index[~signal]
-        bkg_fold = background_fold(group["event_id"].to_numpy()[~signal], test_size, n_folds, random_state)
-        try:
-            sig_train, sig_test = train_test_split(group.index[signal], test_size=test_size, random_state=random_state)
-            # Sorted, so that the fold split does not depend on the order train_test_split returns.
-            sig_train = pd.Index(sig_train).sort_values()
-            if len(sig_train) < n_folds:
-                raise ValueError(f"{len(sig_train)} training signal candidates, fewer than {n_folds} folds")
-            folds = KFold(n_splits=n_folds, shuffle=True, random_state=random_state)
-            for k, (_, val_pos) in enumerate(folds.split(sig_train)):
-                fold[sig_train[val_pos]] = k
-        except ValueError as err:
-            raise DataError(f"pT bin {b}: too few candidates to split ({counts.to_dict()}): {err}") from err
-        missing = sorted(set(range(n_folds)) - set(bkg_fold.tolist()))
-        if missing:
-            raise DataError(f"pT bin {b}: no background in folds {missing} ({counts.to_dict()}); too few collisions")
-        fold[bkg_idx] = bkg_fold
-        is_test[sig_test] = True
-        is_test[bkg_idx[bkg_fold < 0]] = True
-    return df.assign(is_test=is_test, fold=fold)
+        rows = df.index.get_indexer(group.index)
+        for label, name in ((1, "signal"), (0, "background")):
+            present = set(fold[rows][group["label"].to_numpy() == label].tolist())
+            missing = sorted(set(range(-1, n_folds)) - present)
+            if missing:
+                raise DataError(
+                    f"pT bin {b}: no {name} in folds {missing} (-1 = test) "
+                    f"({group['label'].value_counts().to_dict()}); too few collisions"
+                )
+    return df.assign(is_test=fold == -1, fold=fold)
 
 
 def check_guards(df, edges, guards, species):
@@ -370,10 +379,19 @@ def prepare_species(trees, cfg, species, data_trees=None):
 NOT_IN_SAMPLE_HASH = ("model_params", "sign_symmetry", "significance")
 
 
+def file_fingerprint(path):
+    """An input file as {name, size}: identifies it without the local directory, so that samples, applied
+    files and their JSON do not depend on where the data sit (and do not record it). A file that does not
+    exist (in tests) gets size None."""
+    path = Path(path)
+    return {"name": path.name, "size": path.stat().st_size if path.is_file() else None}
+
+
 def sample_hash(cfg, input_files, data_files=()):
     """Short fingerprint of everything that determines the samples: analysis config, MC and data input files."""
     cfg = {k: v for k, v in cfg.items() if k not in NOT_IN_SAMPLE_HASH}
-    inputs = {"inputs": [str(f) for f in input_files], "data_inputs": [str(f) for f in data_files]}
+    inputs = {"inputs": [file_fingerprint(f) for f in input_files],
+              "data_inputs": [file_fingerprint(f) for f in data_files]}
     payload = json.dumps({"config": cfg, **inputs}, sort_keys=True)
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
@@ -405,8 +423,8 @@ def write_samples(df, cfg, species, input_files, output_root, data_files=()):
             "features": features,
             "meta_columns": meta_columns,
             "sample_hash": fingerprint,
-            "input_files": [str(f) for f in input_files],
-            "data_input_files": [str(f) for f in data_files],
+            "input_files": [file_fingerprint(f) for f in input_files],
+            "data_input_files": [file_fingerprint(f) for f in data_files],
         }
         part = df.loc[df["pt_bin"] == b, features + meta_columns + list(SAMPLE_COLUMNS_EXTRA)]
         table = pa.Table.from_pandas(part, preserve_index=False)
@@ -427,8 +445,11 @@ def write_samples(df, cfg, species, input_files, output_root, data_files=()):
         # Tree column whose runs define a collision (None: every candidate is its own event).
         "event_column": cfg["split"].get("event_column"),
         "bkg_source": bkg_source(cfg),
-        "data_input_files": [str(f) for f in data_files],
-        # Preselection the analysis must repeat before applying the score thresholds (None: no veto).
+        "data_input_files": [file_fingerprint(f) for f in data_files],
+        # Cuts the analysis must repeat before applying the score thresholds: the tree creator cuts, the
+        # species preselection (None: none) and the competing-mass veto (None: no veto).
+        "tree_creator_cuts": cfg.get("tree_creator_cuts"),
+        "preselection": cfg["species"][species].get("preselection"),
         "competing_mass_veto": cfg["species"][species].get("competing_mass_veto"),
     }
     manifest_path = species_dir / "manifest.json"

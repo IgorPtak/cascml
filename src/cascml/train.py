@@ -181,7 +181,7 @@ def train_species(species_dir, xgb_params, model_name, seed, params_file=None, s
         "features": features,
         "pt_bins": manifest["pt_bins"],
         "seed": seed,
-        "params_file": None if params_file is None else str(params_file),
+        "params_file": None if params_file is None else Path(params_file).name,
         "params": params,
         "max_bkg_per_signal": cascml_params["max_bkg_per_signal"],
         "sign_symmetric": list(sign_symmetric),

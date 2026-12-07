@@ -13,7 +13,7 @@ from cascml.data import (
     DATA_ID_OFFSET,
     SOURCE_DATA,
     DataError,
-    background_fold,
+    event_fold,
     bin_dir_name,
     list_trees,
     read_manifest,
@@ -76,7 +76,7 @@ def test_apply_scores_every_candidate_like_the_trained_model(exported, data_file
     meta = json.loads(pq.read_schema(out).metadata[APPLIED_META_KEY])
     assert meta["model"] == "m"
     assert meta["sample_hash"] == manifest["sample_hash"]
-    assert meta["input_files"] == [str(data_file)]
+    assert meta["input_files"] == [{"name": data_file.name, "size": data_file.stat().st_size}]
     assert meta["training_overlap"] is False
     assert "in_training" not in df.columns  # files not used in training: every candidate is independent
 
@@ -112,7 +112,7 @@ def test_main_apply(exported, data_file, cfg, tmp_path, capsys):
     assert applied_path(exported, "m", "AO2D").is_file()  # default name: input file stem
 
 
-def _sample_with_data_background(cfg, make_sample, tmp_path, data_file, fold_rule=background_fold):
+def _sample_with_data_background(cfg, make_sample, tmp_path, data_file, fold_rule=event_fold):
     """Sample whose background in bin 0 is the first 40 data candidates (collisions of 3 entries, as in
     data_file), split by `fold_rule` of their event_id; trained and exported as model 'm'."""
     split = cfg["split"]
@@ -142,16 +142,15 @@ def test_apply_marks_candidates_used_in_training(cfg, tmp_path, make_sample, dat
     # Collisions of 3 consecutive entries (centrality i // 3 in data_file).
     entry = applied["cand_id"] - DATA_ID_OFFSET
     assert (applied.loc[entry < 60, "event_id"] == DATA_ID_OFFSET + entry[entry < 60] // 3 * 3).all()
-    # Only data candidates of the training part, from the sample, are marked as trained on.
-    used = set(ids[fold >= 0])
+    # Only data candidates of the training folds (>= 1) of the sample are marked as trained on.
+    used = set(ids[fold > 0])
     assert applied["in_training"].tolist() == [c in used for c in applied["cand_id"]]
     # Test and validation parts: the event hash, for every candidate, also outside the sample.
-    expected = background_fold(applied["event_id"], test_size, n_folds, seed)
+    expected = event_fold(applied["event_id"], test_size, n_folds, seed)
     assert applied["test_part"].tolist() == (expected == -1).tolist()
     assert applied["in_validation"].tolist() == (expected == 0).tolist()
     assert (applied.groupby("event_id")["test_part"].nunique() == 1).all()
-    assert not (applied["in_training"] & applied["in_validation"] & (expected != 0)).any()
-    assert not (applied["in_training"] & applied["test_part"]).any()
+    assert not (applied["in_training"] & (applied["in_validation"] | applied["test_part"])).any()
     meta = json.loads(pq.read_schema(out).metadata[APPLIED_META_KEY])
     assert meta["training_overlap"] is True
     assert meta["validation_fraction"] == pytest.approx((1 - test_size) / n_folds)
@@ -162,7 +161,7 @@ def test_apply_rejects_samples_split_by_another_rule(cfg, tmp_path, make_sample,
     cfg["split"]["event_column"] = "fCentrality"
 
     def shifted(events, test_size, n_folds, seed):  # e.g. samples made with another random_state
-        return background_fold(events, test_size, n_folds, seed + 1)
+        return event_fold(events, test_size, n_folds, seed + 1)
 
     sdir, _, _ = _sample_with_data_background(cfg, make_sample, tmp_path, data_file, fold_rule=shifted)
     trees = list_trees([data_file], "DF_", "O2camlcandidates")
@@ -180,9 +179,24 @@ def test_apply_rejects_other_collision_numbering(cfg, tmp_path, make_sample, dat
         apply_model(trees, cfg, "xi", sdir, "m", "data", [data_file])
 
 
+def test_apply_uses_the_preselection_of_the_samples(cfg, tmp_path, make_sample, make_ao2d):
+    cuts = [{"column": "fBachTPCRows", "min": 50}]
+    cfg["species"]["xi"]["preselection"] = cuts
+    sdir = write_samples(make_sample(cfg, signal_shift=1.0), cfg, "xi", [Path("/data/fake.root")], tmp_path).parent
+    train_species(sdir, PARAMS, "m", seed=42)
+    export_species(sdir, "m", cfg["export"]["onnx_dir_name"], opset=15, seed=0)
+    data = make_ao2d([[{"fBachTPCRows": 0.0}, {}]], drop=FLAGS)  # entry 0 fails the preselection
+    del cfg["species"]["xi"]["preselection"]  # apply follows the samples, not the current config
+    out, df = apply_model(list_trees([data], "DF_", "O2camlcandidates"), cfg, "xi", sdir, "m", "data", [data])
+    assert list(df["cand_id"]) == [DATA_ID_OFFSET + 1]
+    assert json.loads(pq.read_schema(out).metadata[APPLIED_META_KEY])["preselection"] == cuts
+
+
 def test_training_overlap_needs_the_same_file_list():
-    manifest = {"data_input_files": ["/d/a.root", "/d/b.root"]}
+    # Files are compared by name and size, so the same files in another directory still match.
+    manifest = {"data_input_files": [{"name": "a.root", "size": None}, {"name": "b.root", "size": None}]}
     assert training_overlap(manifest, [Path("/d/a.root"), Path("/d/b.root")]) is True
+    assert training_overlap(manifest, [Path("/elsewhere/a.root"), Path("/elsewhere/b.root")]) is True
     assert training_overlap(manifest, [Path("/d/c.root")]) is False
     for files in ([Path("/d/a.root")], [Path("/d/b.root"), Path("/d/a.root")]):
         with pytest.raises(DataError, match="exactly"):
