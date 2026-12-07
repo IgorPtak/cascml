@@ -61,7 +61,7 @@ TOP_LEVEL_KEYS = {
 }
 
 # Optional keys: may be absent from the analysis config.
-OPTIONAL_TOP_LEVEL_KEYS = {"model_params"}
+OPTIONAL_TOP_LEVEL_KEYS = {"model_params", "sign_symmetry"}
 DEFAULT_MODEL_PARAMS = "model_params.yml"
 
 
@@ -113,6 +113,8 @@ def validate_analysis(cfg):
                 f"feature '{name}': unknown transform '{transform}'; "
                 f"allowed: {sorted(ALLOWED_TRANSFORMS)}"
             )
+
+    _validate_sign_symmetry(cfg)
 
     meta_columns = cfg["meta_columns"]
     if not isinstance(meta_columns, dict):
@@ -189,6 +191,26 @@ def validate_analysis(cfg):
     for wp in cfg["validation"].get("working_points", []):
         _require_fraction(wp, "validation.working_points")
             
+
+def _validate_sign_symmetry(cfg):
+    """Optional sign_symmetry: {features: [distinct model features whose sign is flipped together]}."""
+    if "sign_symmetry" not in cfg:
+        return
+    sym = cfg["sign_symmetry"]
+    if not isinstance(sym, dict) or set(sym) != {"features"}:
+        raise ConfigError("sign_symmetry must map exactly 'features'")
+    names = sym["features"]
+    if not isinstance(names, list) or not names or len(set(names)) != len(names):
+        raise ConfigError("sign_symmetry.features must be a non-empty list of distinct feature names")
+    unknown = [n for n in names if n not in cfg["features"]]
+    if unknown:
+        raise ConfigError(f"sign_symmetry.features {unknown} are not model features")
+
+
+def sign_symmetric_features(cfg):
+    """Features flipped together in training (empty without sign_symmetry)."""
+    return list((cfg.get("sign_symmetry") or {}).get("features", []))
+
 
 def _validate_veto(cfg, sp_name, sp):
     """Optional competing_mass_veto: {mass_column (a meta column), pdg_mass, half_width > 0}."""
@@ -337,7 +359,10 @@ def run_train(args):
     for sp_name in cfg["species"]:
         xgb_params = model_params_for(params_cfg, sp_name)
         species_dir = output_root / cfg["case"] / sp_name
-        out_path, stats = train_species(species_dir, xgb_params, args.model, seed, params_file=params_path)
+        out_path, stats = train_species(
+            species_dir, xgb_params, args.model, seed, params_file=params_path,
+            sign_symmetric=sign_symmetric_features(cfg),
+        )
         print(f"species {sp_name}, model {args.model}: {out_path}")
         for s in stats:
             spw = s["scale_pos_weight"]
@@ -350,6 +375,8 @@ def run_train(args):
             if s["best_score"] is not None:
                 parts.append(f"val_auc={s['best_score']:.4f}")
             parts.append(f"scale_pos_weight={spw_text}")
+            if s["flip_asymmetry_val"] is not None:
+                parts.append(f"sign-flip |dscore| mean={s['flip_asymmetry_val']['mean']:.4f}")
             print(f"  pT [{s['pt_lo']}, {s['pt_hi']}): {', '.join(parts)}")
     return 0
 

@@ -307,8 +307,8 @@ def prepare_species(trees, cfg, species, data_trees=None):
 
 
 # Config keys that do not change the samples; left out of sample_hash so that editing them does not
-# invalidate samples already on disk.
-NOT_IN_SAMPLE_HASH = ("model_params",)
+# invalidate samples already on disk. sign_symmetry acts only in training.
+NOT_IN_SAMPLE_HASH = ("model_params", "sign_symmetry")
 
 
 def sample_hash(cfg, input_files, data_files=()):

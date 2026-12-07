@@ -463,6 +463,13 @@ def test_manifest_records_competing_mass_veto(prepared, cfg, tmp_path):
     assert sample_hash(cfg, INPUTS) != manifest["sample_hash"]
 
 
+def test_hash_ignores_sign_symmetry(cfg):
+    # Acts only in training: the samples on disk stay valid.
+    base = sample_hash(cfg, INPUTS)
+    cfg["sign_symmetry"] = {"features": ["dcapostopv"]}
+    assert sample_hash(cfg, INPUTS) == base
+
+
 def test_hash_ignores_model_params(cfg):
     # Choosing another hyperparameter file must not invalidate the samples.
     base = sample_hash(cfg, INPUTS)

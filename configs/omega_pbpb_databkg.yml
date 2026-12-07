@@ -34,6 +34,14 @@ features:
   bachBaryonCosPA:     {column: fBachBaryonCosPA}
   bachBaryonDCAxyToPV: {column: fBachBaryonDCAxyToPV}
 
+# Signal comes from MC (both field polarities, ~50% of each DCA sign), background from LHC23 data (one polarity
+# dominates: ~60% dcapostopv < 0, in the data signal too). The sign of the DCAs thus tells data from MC, not
+# signal from background. Training sees every candidate also with these signs flipped together (the other
+# polarity), so the model cannot use the sign. Training only: samples and ONNX inputs keep the signed values
+# that O2 provides. Remove once the features are |DCA| in CascadeMlResponse.h.
+sign_symmetry:
+  features: [dcapostopv, dcanegtopv, dcabachtopv, bachBaryonDCAxyToPV]
+
 # Stored in the samples for physics checks (mass sculpting, centrality); never model inputs.
 meta_columns:
   mass_xi:    {column: fMXi}
