@@ -8,12 +8,41 @@ import numpy as np
 import xgboost as xgb
 
 from cascml.data import DataError, bin_dir_name, read_manifest, read_sample
-from cascml.validate import scores_path, write_scores
+from cascml.validate import SENTINEL_THRESHOLD, scores_path, write_scores
 
 
 def feature_matrix(frame, features):
     """Model input in manifest["features"] order, float32 (the O2 C++ side uses float)."""
     return frame[features].to_numpy(dtype=np.float32)
+
+
+def sign_flipped(X, columns):
+    """Copy of X with the sign of `columns` flipped together, as with the opposite magnetic field.
+
+    The field direction flips the curvature of every track at once, so the signed DCAs change sign together;
+    flipping them one by one would destroy their physical correlation (e.g. the Lambda daughters of a Xi-
+    have opposite signs). Sentinels (|x| >= SENTINEL_THRESHOLD, e.g. 1000) are not values and are kept.
+    """
+    out = X.copy()
+    part = out[:, columns]
+    out[:, columns] = np.where(np.abs(part) < SENTINEL_THRESHOLD, -part, part)
+    return out
+
+
+def symmetrized(X, y, columns):
+    """X and y with every candidate twice: as recorded and sign-flipped. No columns: unchanged.
+
+    Both classes are doubled, so n_bkg / n_sig (scale_pos_weight auto) does not change.
+    """
+    if not columns:
+        return X, y
+    return np.concatenate([X, sign_flipped(X, columns)]), np.concatenate([y, y])
+
+
+def flip_asymmetry(model, X, columns):
+    """Mean and maximum |score(x) - score(flipped x)|: 0 for a model blind to the field direction."""
+    diff = np.abs(model.predict_proba(X)[:, 1] - model.predict_proba(sign_flipped(X, columns))[:, 1])
+    return {"mean": float(diff.mean()), "max": float(diff.max())}
 
 
 def resolve_params(params, y_train):
@@ -43,8 +72,12 @@ def trim_and_save(clf, path):
     return n_rounds_trained
 
 
-def train_species(species_dir, xgb_params, model_name, seed, params_file=None):
-    """Train one XGBClassifier per pT bin and write models/<model>/scores.parquet."""
+def train_species(species_dir, xgb_params, model_name, seed, params_file=None, sign_symmetric=()):
+    """Train one XGBClassifier per pT bin and write models/<model>/scores.parquet.
+
+    `sign_symmetric`: feature names whose sign is flipped together in an extra copy of the training and
+    early-stopping candidates (sign_symmetry in the analysis config). The samples themselves are not changed.
+    """
     species_dir = Path(species_dir)
     if not (species_dir / "manifest.json").is_file():
         raise DataError(f"no samples in {species_dir} (manifest.json is missing); run cascml prepare first")
@@ -52,6 +85,7 @@ def train_species(species_dir, xgb_params, model_name, seed, params_file=None):
     manifest = read_manifest(species_dir)
     features = manifest["features"]
     params = {"random_state": seed, **xgb_params}
+    flip_columns = [features.index(name) for name in sign_symmetric]
     
     all_cand_ids = []
     all_scores = []
@@ -62,9 +96,8 @@ def train_species(species_dir, xgb_params, model_name, seed, params_file=None):
         train = df[df["fold"] > 0]
         val = df[df["fold"] == 0]
         
-        X_train = feature_matrix(train, features)
-        y_train = train["label"].to_numpy()
-        X_val = feature_matrix(val, features)
+        X_train, y_train = symmetrized(feature_matrix(train, features), train["label"].to_numpy(), flip_columns)
+        X_val, y_val = symmetrized(feature_matrix(val, features), val["label"].to_numpy(), flip_columns)
         bin_params = resolve_params(params, y_train)
 
         clf = xgb.XGBClassifier(**bin_params)
@@ -72,7 +105,7 @@ def train_species(species_dir, xgb_params, model_name, seed, params_file=None):
         clf.fit(
             X_train,
             y_train,
-            eval_set=[(X_val, val["label"].to_numpy())],
+            eval_set=[(X_val, y_val)],
             verbose=False,
         )
         train_time_s = time.perf_counter() - start
@@ -98,6 +131,9 @@ def train_species(species_dir, xgb_params, model_name, seed, params_file=None):
             "scale_pos_weight": bin_params.get("scale_pos_weight"),
             "train_time_s": round(train_time_s, 3),
             "params_resolved": bin_params,
+            # On fold 0 as recorded (not doubled); None without sign_symmetry.
+            "flip_asymmetry_val": flip_asymmetry(model, feature_matrix(val, features), flip_columns)
+            if flip_columns else None,
         })
 
     out_path = scores_path(species_dir, model_name)
@@ -121,6 +157,7 @@ def train_species(species_dir, xgb_params, model_name, seed, params_file=None):
         "seed": seed,
         "params_file": None if params_file is None else str(params_file),
         "params": params,
+        "sign_symmetric": list(sign_symmetric),
         "bins": bin_stats,
     }
     out_path.with_name("train_meta.json").write_text(json.dumps(meta, indent=2) + "\n")

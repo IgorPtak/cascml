@@ -198,3 +198,27 @@ def test_model_params_key_is_optional_and_checked(cfg):
         cfg["model_params"] = bad
         with pytest.raises(ConfigError, match="model_params"):
             validate_analysis(cfg)
+
+
+DCA_SIGNED = ["dcapostopv", "dcanegtopv", "dcabachtopv", "bachBaryonDCAxyToPV"]
+
+
+def test_sign_symmetry_config_passes(cfg):
+    cfg["sign_symmetry"] = {"features": list(DCA_SIGNED)}
+    validate_analysis(cfg)
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        pytest.param(["dcapostopv"], "must map exactly", id="not-a-mapping"),
+        pytest.param({"features": [], "x": 1}, "must map exactly", id="extra-key"),
+        pytest.param({"features": []}, "non-empty list", id="empty"),
+        pytest.param({"features": ["dcapostopv", "dcapostopv"]}, "distinct", id="duplicate"),
+        pytest.param({"features": ["dcapostopv", "fDCApostopv"]}, "not model features", id="unknown"),
+    ],
+)
+def test_invalid_sign_symmetry_raises(cfg, value, message):
+    cfg["sign_symmetry"] = value
+    with pytest.raises(ConfigError, match=message):
+        validate_analysis(cfg)

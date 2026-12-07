@@ -8,7 +8,7 @@ import yaml
 
 from cascml.cli import ConfigError, main, model_params_for
 from cascml.data import DataError, bin_dir_name, read_manifest, read_sample, write_samples
-from cascml.train import feature_matrix, resolve_params, train_species
+from cascml.train import feature_matrix, flip_asymmetry, resolve_params, sign_flipped, symmetrized, train_species
 from cascml.validate import read_scores, scores_path
 
 # Small and single-threaded: fast and bit-for-bit reproducible.
@@ -260,3 +260,60 @@ def test_main_train_picks_model_params_file(
     assert meta["params_file"] == str((tmp_path / expected_file).resolve())
     assert meta["params"]["n_estimators"] == expected_trees
 
+
+
+# sign symmetry (opposite magnetic field)
+
+
+def test_sign_flipped_flips_columns_together_and_keeps_sentinels():
+    X = np.array([[0.2, -0.3, 5.0, 1000.0], [-0.1, 0.4, 6.0, -0.02]], dtype=np.float32)
+    before = X.copy()
+    out = sign_flipped(X, [0, 1, 3])
+    expected = np.array([[-0.2, 0.3, 5.0, 1000.0], [0.1, -0.4, 6.0, 0.02]], dtype=np.float32)  # float32 like X
+    np.testing.assert_array_equal(out, expected)
+    np.testing.assert_array_equal(X, before)  # input not modified
+
+
+def test_symmetrized_doubles_both_classes():
+    X = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=np.float32)
+    y = np.array([0, 0, 1])
+    Xs, ys = symmetrized(X, y, [0])
+    assert Xs.shape == (6, 2)
+    assert list(ys) == [0, 0, 1, 0, 0, 1]  # n_bkg / n_sig stays 2
+    np.testing.assert_array_equal(Xs[3:, 0], -X[:, 0])
+    assert symmetrized(X, y, []) == (X, y)
+
+
+def _sign_is_the_label(cfg, make_sample, tmp_path):
+    """Sample in which the sign of dcapostopv alone tells signal (+) from background (-), like the
+    MC-signal / data-background polarity difference; the other features separate the classes weakly."""
+    df = make_sample(cfg, signal_shift=0.5)
+    df["dcapostopv"] = (np.abs(df["dcapostopv"]) + 0.01) * np.where(df["label"] == 1, 1, -1).astype(np.float32)
+    return write_samples(df, cfg, "xi", [Path("/data/fake.root")], tmp_path).parent
+
+
+def test_sign_symmetry_stops_the_model_from_using_the_sign(cfg, make_sample, tmp_path):
+    sdir = _sign_is_the_label(cfg, make_sample, tmp_path)
+    features = read_manifest(sdir)["features"]
+    col = [features.index("dcapostopv")]
+    val, _ = read_sample(sdir / bin_dir_name(0.5, 1.5) / "data" / "sample.parquet")
+    X_val = feature_matrix(val[val["fold"] == 0], features)
+
+    def asymmetry(model_name):
+        model = xgb.XGBClassifier()
+        model.load_model(sdir / "models" / model_name / bin_dir_name(0.5, 1.5) / "model.ubj")
+        return flip_asymmetry(model, X_val, col)["mean"]
+
+    train_species(sdir, FAST_PARAMS, "plain", seed=1)
+    _, stats = train_species(sdir, FAST_PARAMS, "sym", seed=1, sign_symmetric=["dcapostopv"])
+    assert asymmetry("plain") > 0.2  # the sign is the strongest cue
+    assert asymmetry("sym") < 0.05
+    assert stats[0]["flip_asymmetry_val"]["mean"] == pytest.approx(asymmetry("sym"), abs=1e-6)
+    meta = json.loads((scores_path(sdir, "sym").with_name("train_meta.json")).read_text())
+    assert meta["sign_symmetric"] == ["dcapostopv"]
+
+
+def test_train_without_sign_symmetry_records_none(species_dir):
+    sdir, _ = species_dir
+    _, stats = train_species(sdir, FAST_PARAMS, "m", seed=1)
+    assert stats[0]["flip_asymmetry_val"] is None
